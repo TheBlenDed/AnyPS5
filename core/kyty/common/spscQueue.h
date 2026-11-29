@@ -305,16 +305,16 @@ private:
 				available = true;
 				break;
 			}
-			if (m_stopped.load(std::memory_order_seq_cst) ||
-			    m_interrupted.load(std::memory_order_seq_cst)) {
+			if (m_stopped.load(std::memory_order_seq_cst)) {
+				break;
+			}
+			if (m_interrupted.load(std::memory_order_seq_cst)) {
+				m_interrupted.exchange(false, std::memory_order_seq_cst);
 				break;
 			}
 			m_consumer_signal.wait(signal, std::memory_order_seq_cst);
 		}
 		m_consumer_sleeping.store(false, std::memory_order_relaxed);
-		if (!available) {
-			m_interrupted.store(false, std::memory_order_relaxed);
-		}
 		return available;
 	}
 
