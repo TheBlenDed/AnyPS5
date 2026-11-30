@@ -1,5 +1,6 @@
 #include "graphics/host_gpu/renderer/commandScheduler.h"
 #if defined(ANYPS5_KYTY)
+#include "graphics/host_gpu/renderer/cache/sparseAddressTable.h"
 #include "graphics/host_gpu/renderer/queueCheckpoints.h"
 #endif
 
@@ -1155,6 +1156,8 @@ void CommandScheduler::QueueSubmit(vk::CommandBuffer buffer, SubmitInfo& submit,
 		if (trace) {
 			queue_lock = PassTiming::HostTime();
 		}
+		SparseAddressTable::BeforeSubmit(*this, m_master.Handle(),
+		                                 m_submitted_tick.load(std::memory_order_acquire), tick);
 #endif
 		result = graphics.queue.submit(1, &submit_info, nullptr);
 #if defined(ANYPS5_KYTY)

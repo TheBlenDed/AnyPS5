@@ -1,5 +1,7 @@
 #include "graphics/host_gpu/renderer/cache/bufferCache.h"
 #if defined(ANYPS5_KYTY)
+#include "graphics/host_gpu/renderer/cache/sparseAddressTable.h"
+#include "graphics/host_gpu/renderer/deviceFaultReport.h"
 #include "graphics/host_gpu/renderer/queueCheckpoints.h"
 #endif
 
@@ -1081,6 +1083,9 @@ void BufferCache::ChangeRegister(BufferId id) {
 	}
 	const auto size_pages = pages.last_exclusive - pages.first;
 	const auto table_offset = PageIndex(buffer.CpuAddress()) * sizeof(vk::DeviceAddress);
+#if defined(ANYPS5_KYTY)
+	SparseAddressTable::Reserve(m_scheduler, table_offset, size_pages * sizeof(vk::DeviceAddress));
+#endif
 	if constexpr (insert) {
 		m_buffers.emplace(buffer.CpuAddress(), id);
 		m_register_epoch++;
@@ -1274,8 +1279,12 @@ BufferCache::BufferCache(GraphicContext& graphics, CommandScheduler& scheduler,
     : m_graphics(graphics), m_scheduler(scheduler), m_resources(resources),
       m_fault_manager(graphics, scheduler, *this),
       m_gds_buffer(graphics, scheduler, MemoryUsage::Stream, 0, AllFlags, GdsBufferSize),
+#if defined(ANYPS5_KYTY)
+      m_bda_pagetable_buffer(SparseAddressTable::Create(graphics, scheduler, BDA_PAGETABLE_SIZE, AllFlags)),
+#else
       m_bda_pagetable_buffer(graphics, scheduler, MemoryUsage::DeviceLocal, 0, AllFlags,
                              BDA_PAGETABLE_SIZE),
+#endif
       m_memory_tracker(page_manager),
       m_staging_buffer(graphics, scheduler, MemoryUsage::Upload, 512 * MiB),
       m_stream_buffer(graphics, scheduler, MemoryUsage::Stream, 64 * MiB),
@@ -1292,9 +1301,15 @@ BufferCache::BufferCache(GraphicContext& graphics, CommandScheduler& scheduler,
 	SetVulkanObjectNameF(m_graphics.device, m_bda_pagetable_buffer.Handle(),
 	                     "BDA Page Table Buffer");
 	m_scheduler.BeginCommand();
-	for (auto* buffer: {&m_bda_pagetable_buffer, m_fault_manager.GetFaultBuffer()}) {
-		buffer->Fill(0, buffer->Size(), 0);
+#if defined(ANYPS5_KYTY)
+	if (!SparseAddressTable::Reserve(m_scheduler, m_bda_pagetable_buffer.Size() - sizeof(vk::DeviceAddress),
+	                                 sizeof(vk::DeviceAddress)))
+#endif
+	{
+		m_bda_pagetable_buffer.Fill(0, m_bda_pagetable_buffer.Size(), 0);
 	}
+	auto* fault = m_fault_manager.GetFaultBuffer();
+	fault->Fill(0, fault->Size(), 0);
 	const auto null_id =
 	    m_slot_buffers.insert(m_graphics, m_scheduler, MemoryUsage::DeviceLocal, 0, AllFlags, 16);
 	EXIT_IF(null_id != NULL_BUFFER_ID);
@@ -1325,6 +1340,9 @@ BufferCache::BufferCache(GraphicContext& graphics, CommandScheduler& scheduler,
 
 BufferCache::~BufferCache() {
 	m_scheduler.SetSubmitHook(nullptr, nullptr);
+#if defined(ANYPS5_KYTY)
+	SparseAddressTable::Close(m_scheduler);
+#endif
 	if (m_scatter_pipeline) {
 		m_graphics.device.destroyPipeline(m_scatter_pipeline);
 	}
@@ -2238,6 +2256,9 @@ void BufferCache::FinishReadbackQueueRead(ReadbackQueueRead& read) {
 		status = m_graphics.device.waitForFences(1, &queue.fence, VK_TRUE, UINT64_MAX);
 	}
 	if (status != vk::Result::eSuccess) {
+#if defined(ANYPS5_KYTY)
+		DeviceFault::Report(m_graphics.device, status);
+#endif
 		EXIT("BufferCache: readback queue wait failed\n");
 	}
 	const auto gpu_ready = trace != 0 ? SteadyNs() : 0;
@@ -4102,6 +4123,9 @@ bool BufferCache::DownloadOnReadbackQueue(Buffer& buffer, std::span<const vk::Bu
 	}
 	const auto status = device.waitForFences(1, &m_readback.fence, VK_TRUE, UINT64_MAX);
 	if (status != vk::Result::eSuccess) {
+#if defined(ANYPS5_KYTY)
+		DeviceFault::Report(device, status);
+#endif
 		EXIT("BufferCache: readback queue wait failed: %s\n", vk::to_string(status).c_str());
 	}
 	(void)device.resetFences(1, &m_readback.fence);

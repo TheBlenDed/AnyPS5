@@ -1,5 +1,7 @@
 #include "common/assert.h"
 #if defined(ANYPS5_KYTY)
+#include "graphics/host_gpu/renderer/cache/sparseAddressTable.h"
+#include "graphics/host_gpu/renderer/deviceFaultReport.h"
 #include "graphics/host_gpu/renderer/queueCheckpoints.h"
 #endif
 
@@ -640,6 +642,12 @@ static vk::Device VulkanCreateDevice(GraphicContext&          graphics,
 	EXIT_NOT_IMPLEMENTED(supported2.features.vertexPipelineStoresAndAtomics != VK_TRUE);
 	EXIT_NOT_IMPLEMENTED(supported2.features.dualSrcBlend != VK_TRUE);
 	vk::PhysicalDeviceFeatures device_features {};
+#if defined(ANYPS5_KYTY)
+	if (SparseAddressTable::Supported(graphics)) {
+		device_features.sparseBinding = VK_TRUE;
+		device_features.sparseResidencyBuffer = VK_TRUE;
+	}
+#endif
 	device_features.fragmentStoresAndAtomics = VK_TRUE;
 	device_features.samplerAnisotropy        = VK_TRUE;
 	device_features.robustBufferAccess       = VK_TRUE;
@@ -738,6 +746,22 @@ static vk::Device VulkanCreateDevice(GraphicContext&          graphics,
 			break;
 		}
 	}
+#if defined(ANYPS5_KYTY)
+	vk::PhysicalDeviceFaultFeaturesEXT fault_enabled {};
+	if (DeviceFault::Requested()) {
+		if (HasExtension(available_extensions, VK_EXT_DEVICE_FAULT_EXTENSION_NAME)) {
+			vk::PhysicalDeviceFeatures2 supported_fault {.pNext = &fault_enabled};
+			physical_device.getFeatures2(&supported_fault);
+			if (fault_enabled.deviceFault) {
+				fault_enabled.deviceFaultVendorBinary &= DeviceFault::BinaryRequested();
+				device_extensions.push_back(VK_EXT_DEVICE_FAULT_EXTENSION_NAME);
+			}
+		}
+		std::fprintf(stderr, "[kyty-device-fault] extension=%s binary_feature=%u\n",
+		             fault_enabled.deviceFault ? "enabled" : "unavailable",
+		             fault_enabled.deviceFault && fault_enabled.deviceFaultVendorBinary ? 1u : 0u);
+	}
+#endif
 	const auto                 extension_count = static_cast<uint32_t>(device_extensions.size());
 	const vk::DeviceCreateInfo create_info {.queueCreateInfoCount    = queue_create_count,
 	                                        .pQueueCreateInfos       = queue_create_infos.data(),
@@ -816,6 +840,11 @@ static vk::Device VulkanCreateDevice(GraphicContext&          graphics,
 		auto& device_info       = create.get<vk::DeviceCreateInfo>();
 		interlock_enabled.pNext = const_cast<void*>(device_info.pNext);
 		device_info.pNext       = &interlock_enabled;
+	}
+	if (fault_enabled.deviceFault) {
+		auto& device_info   = create.get<vk::DeviceCreateInfo>();
+		fault_enabled.pNext = const_cast<void*>(device_info.pNext);
+		device_info.pNext   = &fault_enabled;
 	}
 #endif
 	vk::Device device = nullptr;

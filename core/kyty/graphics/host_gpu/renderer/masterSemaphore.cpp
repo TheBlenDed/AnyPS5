@@ -1,5 +1,6 @@
 #include "graphics/host_gpu/renderer/masterSemaphore.h"
 #if defined(ANYPS5_KYTY)
+#include "graphics/host_gpu/renderer/deviceFaultReport.h"
 #include "graphics/host_gpu/renderer/queueCheckpoints.h"
 #endif
 
@@ -18,6 +19,7 @@ namespace Libs::Graphics {
 
 #if defined(ANYPS5_KYTY)
 void MasterSemaphore::ReportFailure(const char* operation, vk::Result result, uint64_t wait_tick) const {
+	DeviceFault::Report(m_graphics.device, result);
 	QueueCheckpoints::Report(m_graphics.device, m_graphics.queue, "main", result);
 	if (m_graphics.readback_queue != m_graphics.queue) {
 		QueueCheckpoints::Report(m_graphics.device, m_graphics.readback_queue, "readback", result);
