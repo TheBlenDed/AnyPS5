@@ -208,11 +208,13 @@ public:
 		if (heap_refs.load(std::memory_order_relaxed) != 0u) {
 			std::scoped_lock lock {heap_mutex};
 			heap_changes.push_back({info.data, serial});
+			heap_changes_pending.store(true, std::memory_order_release);
 		}
 	}
 
 	static inline std::mutex              heap_mutex;
 	static inline std::vector<HeapChange> heap_changes;
+	static inline std::atomic<bool>       heap_changes_pending {false};
 	static inline std::atomic<uint64_t>   serials {0};
 
 	const uint64_t   serial = serials.fetch_add(1u, std::memory_order_relaxed) + 1u;

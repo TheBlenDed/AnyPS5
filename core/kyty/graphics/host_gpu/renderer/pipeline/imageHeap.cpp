@@ -507,9 +507,13 @@ void ImageHeap::Repoint() {
 
 void ImageHeap::TakeChanges() {
 	m_changes.clear();
+	if (!Image::heap_changes_pending.load(std::memory_order_acquire)) {
+		return;
+	}
 	{
 		std::scoped_lock lock {Image::heap_mutex};
 		std::swap(m_changes, Image::heap_changes);
+		Image::heap_changes_pending.store(false, std::memory_order_release);
 	}
 	std::ranges::sort(m_changes, {}, &Image::HeapChange::serial);
 	const auto [first, last] = std::ranges::unique(m_changes, {}, &Image::HeapChange::serial);
@@ -769,6 +773,9 @@ void ImageHeap::UnmapMemory(uint64_t address, uint64_t size) {
 	{
 		std::scoped_lock lock {Image::heap_mutex};
 		std::ranges::copy_if(m_changes, std::back_inserter(Image::heap_changes), other);
+		if (!Image::heap_changes.empty()) {
+			Image::heap_changes_pending.store(true, std::memory_order_release);
+		}
 	}
 	std::erase_if(m_changes, other);
 	std::scoped_lock lock {m_mutex};

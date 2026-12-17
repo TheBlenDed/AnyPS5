@@ -7,6 +7,7 @@
 #include "graphics/host_gpu/graphicContext.h"
 #include "graphics/host_gpu/renderer/commandScheduler.h"
 
+#include <cstdlib>
 #include <cstring>
 #include <numeric>
 #include <vk_mem_alloc.h>
@@ -43,6 +44,34 @@ constexpr vk::AccessFlags MEMORY_ACCESS =
 	}
 	return VMA_MEMORY_USAGE_AUTO_PREFER_DEVICE;
 }
+
+#if defined(ANYPS5_KYTY)
+[[nodiscard]] uint32_t PreferredNonBarMemoryTypes(const GraphicContext& graphics) {
+	static const bool enabled = [] {
+		const char* value = std::getenv("KYTY_PREFER_NON_BAR_DEVICE_LOCAL");
+		return value != nullptr && value[0] == '1' && value[1] == '\0';
+	}();
+	if (!enabled || graphics.physical_device_properties.deviceType != vk::PhysicalDeviceType::eDiscreteGpu) {
+		return 0;
+	}
+
+	const auto& memory = graphics.physical_device_memory_properties;
+	uint32_t pure_local = 0;
+	bool has_host_visible_local = false;
+	for (uint32_t index = 0; index < memory.memoryTypeCount; ++index) {
+		const auto& type = memory.memoryTypes[index];
+		if (!(type.propertyFlags & vk::MemoryPropertyFlagBits::eDeviceLocal)) {
+			continue;
+		}
+		if (type.propertyFlags & vk::MemoryPropertyFlagBits::eHostVisible) {
+			has_host_visible_local = true;
+		} else {
+			pure_local |= uint32_t {1} << index;
+		}
+	}
+	return has_host_visible_local ? pure_local : 0;
+}
+#endif
 
 [[nodiscard]] bool AlignUp(uint64_t value, uint64_t alignment, uint64_t& result) {
 	if (alignment == 0) {
@@ -104,7 +133,19 @@ Buffer::Buffer(GraphicContext& graphics, CommandScheduler& scheduler, MemoryUsag
 		    graphics.allocator, static_cast<const VkBufferCreateInfo*>(buffer_info), &allocation_info,
 		    &native_buffer, &m_allocation, &allocation_result));
 	};
+#if defined(ANYPS5_KYTY)
+	if (usage == MemoryUsage::DeviceLocal) {
+		allocation_info.memoryTypeBits = PreferredNonBarMemoryTypes(graphics);
+	}
+#endif
 	auto result = create();
+#if defined(ANYPS5_KYTY)
+	if (allocation_info.memoryTypeBits != 0 &&
+	    (result == vk::Result::eErrorFeatureNotPresent || result == vk::Result::eErrorOutOfDeviceMemory)) {
+		allocation_info.memoryTypeBits = 0;
+		result = create();
+	}
+#endif
 	if (result == vk::Result::eErrorOutOfDeviceMemory) {
 		LOGF("Buffer allocation ran out of device memory with budget enforcement: size=%" PRIu64
 		     ", memory_usage=%u; retrying without the budget limit\n",

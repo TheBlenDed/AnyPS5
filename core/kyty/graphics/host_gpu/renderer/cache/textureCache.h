@@ -86,7 +86,7 @@ public:
 	[[nodiscard]] bool ClearImageFromBuffer(CommandBuffer& command, uint64_t address, uint64_t size,
 	                                        uint32_t packed_clear);
 	bool               InvalidateMemory(uint64_t address, uint64_t size);
-	void               FlushLazyReadback(uint64_t address, uint64_t size);
+	void               FlushLazyReadback(uint64_t address, uint64_t size, bool mark_consumer = true);
 	void               InvalidateMemoryFromGPU(uint64_t address, uint64_t size);
 	[[nodiscard]] bool CopyToImage(uint64_t address, uint64_t source, uint64_t size);
 	[[nodiscard]] bool IsRegionRegistered(uint64_t address, uint64_t size);
@@ -431,7 +431,7 @@ private:
 	[[nodiscard]] bool DownloadQueuedImages();
 	void               ArmLazyReadback(Image& image);
 	void               DisarmLazyReadback(Image& image);
-	void               FlushLazyImages(std::span<const std::pair<ImageId, uint64_t>> images);
+	void               FlushLazyImages(std::span<const std::pair<ImageId, uint64_t>> images, bool mark_consumer);
 	[[nodiscard]] static bool ReadbackArmedIn(const Image& image, uint64_t address,
 	                                          uint64_t size) noexcept;
 	[[nodiscard]] bool        HasArmedReadback(uint64_t address, uint64_t size) KYTY_REQUIRES(m_lock);

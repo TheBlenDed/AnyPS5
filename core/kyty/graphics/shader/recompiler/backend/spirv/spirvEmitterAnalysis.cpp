@@ -168,10 +168,11 @@ uint32_t LoadImageDescriptor(EmitterState& state, uint32_t resource, uint32_t mi
 	state.builder.AddFunction(spv::OpLoad, ImageDescriptorDefinition(state, resource_info, kind).type,
 	                          image, pointer);
 	if (array_index != 0u) {
-		DecorateNonUniformDescriptor(state, image,
-		    IR::ImageBindingResourceClass(kind) == IR::ImageResourceClass::Storage
-		        ? spv::CapabilityStorageImageArrayNonUniformIndexing
-		        : spv::CapabilitySampledImageArrayNonUniformIndexing);
+		const auto capability = IR::ImageBindingResourceClass(kind) == IR::ImageResourceClass::Storage
+		                            ? spv::CapabilityStorageImageArrayNonUniformIndexing
+		                            : spv::CapabilitySampledImageArrayNonUniformIndexing;
+		DecorateNonUniformDescriptor(state, pointer, capability);
+		DecorateNonUniformDescriptor(state, image, capability);
 	}
 	return image;
 }
@@ -187,8 +188,10 @@ uint32_t LoadSamplerDescriptor(EmitterState& state, uint32_t sampler, uint32_t a
 	    IR::DescriptorBindingKind::Samplers, sampler, "sampler descriptor array was not emitted");
 	const auto sampler_id = state.builder.AllocateId();
 	state.builder.AddFunction(spv::OpLoad, state.sampler_type, sampler_id, pointer);
-	if (array_index != 0u)
+	if (array_index != 0u) {
+		DecorateNonUniformDescriptor(state, pointer, spv::CapabilitySampledImageArrayNonUniformIndexing);
 		DecorateNonUniformDescriptor(state, sampler_id, spv::CapabilitySampledImageArrayNonUniformIndexing);
+	}
 	return sampler_id;
 }
 

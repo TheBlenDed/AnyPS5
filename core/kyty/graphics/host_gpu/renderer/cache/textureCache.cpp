@@ -582,6 +582,7 @@ void TextureCache::RegisterImage(ImageId id) {
 void TextureCache::UnregisterImage(ImageId id) {
 	auto& image = m_slot_images[id];
 	image.HeapChanged();
+	DisarmLazyReadback(image);
 	UntrackImage(id);
 	if (image.partial_candidate) {
 		image.partial_candidate = false;
@@ -1075,7 +1076,7 @@ bool TextureCache::HasArmedReadback(uint64_t address, uint64_t size) {
 	return armed;
 }
 
-void TextureCache::FlushLazyReadback(uint64_t address, uint64_t size) {
+void TextureCache::FlushLazyReadback(uint64_t address, uint64_t size, bool mark_consumer) {
 	if (m_lazy_images.load(std::memory_order_relaxed) == 0) {
 		return;
 	}
@@ -1094,10 +1095,10 @@ void TextureCache::FlushLazyReadback(uint64_t address, uint64_t size) {
 		return;
 	}
 	m_scheduler.Context().GetGpu().SendUrgentCommandSync(
-	    [this, armed = std::move(armed)] { FlushLazyImages(armed); }, false);
+	    [this, armed = std::move(armed), mark_consumer] { FlushLazyImages(armed, mark_consumer); }, false);
 }
 
-void TextureCache::FlushLazyImages(std::span<const std::pair<ImageId, uint64_t>> images) {
+void TextureCache::FlushLazyImages(std::span<const std::pair<ImageId, uint64_t>> images, bool mark_consumer) {
 	bool downloaded = false;
 	{
 		Common::ScopedLock lock {m_lock};
@@ -1106,7 +1107,9 @@ void TextureCache::FlushLazyImages(std::span<const std::pair<ImageId, uint64_t>>
 			if (image == nullptr || image->serial != serial || image->readback_begin == 0) {
 				continue;
 			}
-			m_readback_consumers.insert(ReadbackConsumerKey(image->info));
+			if (mark_consumer) {
+				m_readback_consumers.insert(ReadbackConsumerKey(image->info));
+			}
 			if (image->IsGpuModified() && DownloadImageMemory(id)) {
 				downloaded = true;
 			}
@@ -3564,7 +3567,7 @@ bool TextureCache::InvalidateMemory(uint64_t address, uint64_t size) {
 	if (CommandScheduler::InDeferredOperation() && !GuestGpu::IsGpuThread()) {
 		return InvalidateFromCompletion(address, size);
 	}
-	FlushLazyReadback(address, size);
+	FlushLazyReadback(address, size, false);
 	Common::ScopedLock lock {m_lock};
 	return InvalidateLocked(address, size);
 }
@@ -3572,7 +3575,7 @@ bool TextureCache::InvalidateMemory(uint64_t address, uint64_t size) {
 bool TextureCache::InvalidateFromCompletion(uint64_t address, uint64_t size) {
 	auto& gpu = m_scheduler.Context().GetGpu();
 	if (gpu.IsStopping()) {
-		FlushLazyReadback(address, size);
+		FlushLazyReadback(address, size, false);
 		Common::ScopedLock lock {m_lock};
 		return InvalidateLocked(address, size);
 	}
