@@ -82,6 +82,7 @@ htmlcov/
 
 *.tmp
 *.log
+/logs/
 *.bak
 *.swp
 
