@@ -3,14 +3,15 @@
 
 #include <atomic>
 #include <cstdint>
-#ifdef _WIN32
+#if defined(_WIN32) && __has_include("prx/libc/include/HostAddressWait.hpp")
+#define ANYPS5_AGC_HOST_ADDRESS_WAIT 1
 #include <thread>
 #include "prx/libc/include/HostAddressWait.hpp"
 #endif
 
 namespace AgcDriver {
 
-#ifdef _WIN32
+#ifdef ANYPS5_AGC_HOST_ADDRESS_WAIT
 namespace MutexDetail {
 
 static_assert(sizeof(std::atomic<std::uint32_t>) == sizeof(std::uint32_t) && std::atomic<std::uint32_t>::is_always_lock_free);
@@ -28,7 +29,7 @@ inline bool AddressWaits() noexcept {
 #endif
 
 inline void WaitWhile(const std::atomic<std::uint32_t>& word, std::uint32_t value) noexcept {
-#ifdef _WIN32
+#ifdef ANYPS5_AGC_HOST_ADDRESS_WAIT
     if (MutexDetail::AddressWaits()) {
         while (word.load(std::memory_order_relaxed) == value) {
             if (!HostAddressWait::HostAddressWait_nid_no_patch(MutexDetail::WordAddress(word), value)) std::this_thread::yield();
@@ -40,7 +41,7 @@ inline void WaitWhile(const std::atomic<std::uint32_t>& word, std::uint32_t valu
 }
 
 inline void WakeOne(std::atomic<std::uint32_t>& word) noexcept {
-#ifdef _WIN32
+#ifdef ANYPS5_AGC_HOST_ADDRESS_WAIT
     if (MutexDetail::AddressWaits()) {
         HostAddressWait::HostAddressWakeOne_nid_no_patch(MutexDetail::WordAddress(word));
         return;
@@ -50,7 +51,7 @@ inline void WakeOne(std::atomic<std::uint32_t>& word) noexcept {
 }
 
 inline void WakeAll(std::atomic<std::uint32_t>& word) noexcept {
-#ifdef _WIN32
+#ifdef ANYPS5_AGC_HOST_ADDRESS_WAIT
     if (MutexDetail::AddressWaits()) {
         HostAddressWait::HostAddressWakeAll_nid_no_patch(MutexDetail::WordAddress(word));
         return;
@@ -58,6 +59,8 @@ inline void WakeAll(std::atomic<std::uint32_t>& word) noexcept {
 #endif
     word.notify_all();
 }
+
+#undef ANYPS5_AGC_HOST_ADDRESS_WAIT
 
 class Mutex {
 public:
