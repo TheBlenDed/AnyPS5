@@ -98,6 +98,12 @@ struct MemoryInfo {
 	[[nodiscard]] bool SupportsIndirectBufferLoad(ValueOpcode opcode) const {
 		if (typed && !HasIndirectTypedFormat()) return false;
 		if (data_bits == 8u) return !formatted && opcode == ValueOpcode::LoadBufferU8;
+		if (!typed && formatted && data_bits == 16u) {
+			return ((component_count == 1u || component_count == 2u) &&
+			        opcode == ValueOpcode::LoadBufferU32) ||
+			       ((component_count == 3u || component_count == 4u) &&
+			        opcode == ValueOpcode::LoadBufferU32x2);
+		}
 		if (data_bits == 16u) return !formatted && opcode == ValueOpcode::LoadBufferU16;
 		return data_bits == 32u &&
 		       (formatted ? opcode == ValueOpcode::LoadBufferU32 ||

@@ -6453,7 +6453,8 @@ void TextureCache::MapMemory(uint64_t address, uint64_t size) {
 	Common::ScopedLock lock {m_lock};
 	Common::SmallVector<ImageId, 8> mapped_images;
 	ForEachImageInRegion(address, size, [&](ImageId id, Image& image) {
-		if (image.partial_candidate && image.Overlaps(address, size)) {
+		const bool guest_texture = image.info.IsBlock() && !image.IsGpuModified() && !IsTargetImage(image);
+		if ((image.partial_candidate || guest_texture) && image.Overlaps(address, size)) {
 			mapped_images.push_back(id);
 		}
 	});

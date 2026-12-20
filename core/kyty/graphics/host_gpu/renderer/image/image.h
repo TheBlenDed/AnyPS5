@@ -296,6 +296,7 @@ public:
 		if (notify_heap && heap_refs.load(std::memory_order_relaxed) != 0u) {
 			std::scoped_lock lock {heap_mutex};
 			heap_changes.push_back({info.data, serial, layout_only});
+			heap_changes_pending.store(true, std::memory_order_release);
 		}
 		NotifyDepthCopies();
 	}
@@ -358,6 +359,7 @@ public:
 	static inline std::mutex              heap_mutex;
 	static inline std::mutex              depth_copy_mutex;
 	static inline std::vector<HeapChange> heap_changes;
+	static inline std::atomic<bool>       heap_changes_pending {false};
 	static inline std::atomic<uint64_t>   serials {0};
 	static inline std::atomic<uint64_t>   gpu_write_sequences {0};
 

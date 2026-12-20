@@ -1,3 +1,4 @@
+#include "graphics/host_gpu/renderer/deviceFaultReport.h"
 #include "graphics/host_gpu/renderer/gpuBreadcrumbHistory.h"
 
 #include "common/logging/log.h"
@@ -318,6 +319,7 @@ void NoteProgram(const ShaderModule& module) {
 }
 
 void ReportDeviceLost(GraphicContext& graphics, vk::Result result, const char* call, const char* scheduler, uint64_t tick) {
+	DeviceFault::Report(graphics.device, result);
 	if (result != vk::Result::eErrorDeviceLost || !PerOperation()) return;
 	std::scoped_lock lock(g_init_mutex);
 	if (!g_history) g_history = std::make_unique<History>();

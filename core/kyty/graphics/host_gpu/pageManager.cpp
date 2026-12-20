@@ -8,6 +8,7 @@
 #include "graphics/host_gpu/hotWriteWatch.h"
 #include "graphics/host_gpu/regionDefinitions.h"
 #include "graphics/host_gpu/regionManager.h"
+#include "graphics/host_gpu/sparseArray.h"
 #include "graphics/host_gpu/trackerTrace.h"
 #include "kernel/memory.h"
 
@@ -184,7 +185,6 @@ struct PageManager::Impl {
 			Fatal("unsupported host page size %ld", static_cast<long>(host_page_size));
 		}
 #endif
-		regions = std::make_unique<std::atomic<Region*>[]>(REGION_COUNT);
 	}
 
 	~Impl() {
@@ -269,7 +269,7 @@ struct PageManager::Impl {
 #endif
 		auto* ptr    = region.get();
 		region_storage.push_back(std::move(region));
-		regions[index].store(ptr, std::memory_order_release);
+		regions.Store(index, ptr, std::memory_order_release);
 		return ptr;
 	}
 
@@ -607,8 +607,8 @@ struct PageManager::Impl {
 		Log::WriteToConsoleAndLog(line);
 	}
 
-	std::unique_ptr<std::atomic<Region*>[]> regions;
-	std::vector<std::unique_ptr<Region>>    region_storage;
+	SparseAtomicArray<Region*, REGION_COUNT> regions;
+	std::vector<std::unique_ptr<Region>>     region_storage;
 	std::mutex                              region_mutex;
 
 	std::mutex                                  hot_mutex;

@@ -1112,9 +1112,11 @@ RenderState RenderExecutor::AcquireRenderTargets(CommandBuffer& buffer, RenderCo
 		EXIT_IF(image.backing.samples != target.desc.info.samples || image_view == nullptr);
 #if defined(ANYPS5_KYTY)
 		if ((m_packed_target_slots & (1u << target.target_slot)) != 0u) {
-			const auto extent           = target.Extent();
-			state.width                 = std::min(state.width, extent.width);
-			state.height                = std::min(state.height, extent.height);
+			const auto extent      = ClampRenderAreaToImageView(target.Extent(), image.backing.extent,
+			                                                    target.desc.view_info.base_level);
+			const auto accumulated = IntersectRenderAreas({state.width, state.height}, extent);
+			state.width                 = accumulated.width;
+			state.height                = accumulated.height;
 			state.num_layers            = std::min(state.num_layers, target.desc.view_info.layer_count);
 			state.num_color_attachments = std::max(state.num_color_attachments, target.target_slot + 1);
 			continue;
@@ -1131,9 +1133,11 @@ RenderState RenderExecutor::AcquireRenderTargets(CommandBuffer& buffer, RenderCo
 		              ImageSubresourceRange {view.base_level, view.level_count, view.base_layer,
 		                                     view.layer_count},
 		              buffer.Handle());
-		const auto extent       = target.Extent();
-		state.width             = std::min(state.width, extent.width);
-		state.height            = std::min(state.height, extent.height);
+		const auto extent       = ClampRenderAreaToImageView(target.Extent(), image.backing.extent,
+		                                                      view.base_level);
+		const auto accumulated  = IntersectRenderAreas({state.width, state.height}, extent);
+		state.width             = accumulated.width;
+		state.height            = accumulated.height;
 		state.num_layers        = std::min(state.num_layers, view.layer_count);
 		state.num_color_attachments = std::max(state.num_color_attachments, target.target_slot + 1);
 		auto& attachment            = state.color_attachments[target.target_slot];
@@ -1257,8 +1261,12 @@ RenderState RenderExecutor::AcquireRenderTargets(CommandBuffer& buffer, RenderCo
 		              ImageSubresourceRange {view.base_level, view.level_count, view.base_layer,
 		                                     view.layer_count},
 		              buffer.Handle());
-		state.width               = std::min(state.width, depth.desc.info.extent.width);
-		state.height              = std::min(state.height, depth.desc.info.extent.height);
+		const auto view_extent = ClampRenderAreaToImageView(
+		    {depth.desc.info.extent.width, depth.desc.info.extent.height}, image.backing.extent,
+		    view.base_level);
+		const auto accumulated    = IntersectRenderAreas({state.width, state.height}, view_extent);
+		state.width               = accumulated.width;
+		state.height              = accumulated.height;
 		state.num_layers          = std::min(state.num_layers, view.layer_count);
 		const auto aspects        = ImageViewOps::DepthAspectMask(depth.desc.view_info.format);
 		auto&      attachment     = state.depth_stencil_attachment;

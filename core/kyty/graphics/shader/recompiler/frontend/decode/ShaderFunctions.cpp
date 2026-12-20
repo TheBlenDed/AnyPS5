@@ -6,37 +6,61 @@
 
 #include <fmt/format.h>
 #include <algorithm>
-#include <atomic>
-#include <cstdlib>
 #include <array>
+#include <atomic>
 #include <cstddef>
+#include <cstdlib>
 #include <limits>
-#include <map>
 #include <memory>
 #include <optional>
-#include <set>
+#include <span>
 #include <tuple>
 #include <unordered_map>
 
 namespace Libs::Graphics::ShaderRecompiler::Decoder {
 namespace {
 
-constexpr uint32_t MaxFunctionWords  = 4096;
-constexpr uint32_t MaxExpandedWords  = 524288;
-constexpr uint64_t MaxCallTableBytes = 16u * 1024u * 1024u;
-constexpr size_t   MaxCallTargets    = 256;
+constexpr uint32_t MaxFunctionWords    = 4096;
+constexpr uint32_t MaxExpandedWords    = 524288;
+constexpr uint64_t MaxCallTableBytes   = 16u * 1024u * 1024u;
+constexpr size_t   MaxCallTargets      = 256;
 constexpr size_t   MaxCallTableTargets = 4096;
-constexpr uint32_t VgprHeld          = 0x10000;
+constexpr uint32_t VgprHeld            = 0x10000;
+constexpr uint32_t DenseWordLimit      = 65536;
+constexpr uint32_t InvalidIdx          = std::numeric_limits<uint32_t>::max();
+
+constexpr uint8_t MetaIsVCmp = 1u << 0u;
+constexpr uint8_t MetaHas64  = 1u << 1u;
+
+const auto& GetOpcodeMetaTable() {
+	static const auto table = [] {
+		std::array<uint8_t, static_cast<size_t>(Opcode::COUNT)> meta {};
+		for (const auto op: magic_enum::enum_values<Opcode>()) {
+			const auto name = magic_enum::enum_name(op);
+			uint8_t    bits = 0;
+			if (name.starts_with("V_CMP")) bits |= MetaIsVCmp;
+			if (name.find("64") != std::string_view::npos) bits |= MetaHas64;
+			meta[static_cast<size_t>(op)] = bits;
+		}
+		return meta;
+	}();
+	return table;
+}
+
+uint8_t OpcodeMeta(Opcode op) {
+	const auto& table = GetOpcodeMetaTable();
+	const auto  idx   = static_cast<size_t>(op);
+	return idx < table.size() ? table[idx] : 0u;
+}
 
 bool IsCall(uint32_t word) {
 	return (word & 0xff80ff00u) == 0xbe802100u && ((word >> 16u) & 127u) != 125u;
 }
 
 uint32_t DestinationWords(const Instruction& inst, uint32_t wave_size) {
-	const auto name = magic_enum::enum_name(inst.opcode);
-	if (name.starts_with("V_CMP")) return wave_size / 32u;
-	const bool pair = name.find("64") != std::string_view::npos;
-	return std::max(inst.data_dwords, pair ? 2u : 1u);
+	const auto meta = OpcodeMeta(inst.opcode);
+	if ((meta & MetaIsVCmp) != 0u) return wave_size / 32u;
+	return std::max(inst.data_dwords, (meta & MetaHas64) != 0u ? 2u : 1u);
 }
 
 bool Writes(const Instruction& inst, uint32_t reg, uint32_t wave_size) {
@@ -50,24 +74,98 @@ bool Writes(const Instruction& inst, uint32_t reg, uint32_t wave_size) {
 	        reg < inst.dst2.reg + wave_size / 32u);
 }
 
-bool WritesVgpr(const Instruction& inst, uint32_t reg) {
-	uint32_t count = 1;
+template <typename Fn>
+void ForEachWrittenSgpr(const Instruction& inst, uint32_t wave_size, Fn&& fn) {
+	if (IsCall(inst.raw[0])) {
+		const auto dst = (inst.raw[0] >> 16u) & 127u;
+		fn(dst);
+		fn(dst + 1u);
+		return;
+	}
+	if (inst.dst.kind == OperandKind::Sgpr) {
+		const auto words = DestinationWords(inst, wave_size);
+		for (uint32_t r = inst.dst.reg; r < inst.dst.reg + words; r++) fn(r);
+	}
+	if (inst.dst2.kind == OperandKind::Sgpr) {
+		const auto words = wave_size / 32u;
+		for (uint32_t r = inst.dst2.reg; r < inst.dst2.reg + words; r++) fn(r);
+	}
+}
+
+uint32_t VgprWriteCount(const Instruction& inst) {
 	switch (inst.family) {
-		case Family::MIMG: count = 8; break;
+		case Family::MIMG: return 8;
 		case Family::MUBUF:
 		case Family::MTBUF:
-		case Family::FLAT: count = std::max(inst.data_dwords, 1u); break;
-		case Family::DS: count = std::max(inst.data_dwords, 1u) * 2u; break;
-		default:
-			count = std::max(inst.data_dwords,
-			                 magic_enum::enum_name(inst.opcode).find("64") != std::string_view::npos ? 2u : 1u);
-			break;
+		case Family::FLAT: return std::max(inst.data_dwords, 1u);
+		case Family::DS: return std::max(inst.data_dwords, 1u) * 2u;
+		default: return std::max(inst.data_dwords, (OpcodeMeta(inst.opcode) & MetaHas64) != 0u ? 2u : 1u);
 	}
+}
+
+bool WritesVgpr(const Instruction& inst, uint32_t reg) {
+	const auto count  = VgprWriteCount(inst);
 	const auto covers = [&](const Operand& operand) {
 		return operand.kind == OperandKind::Vgpr && reg >= operand.reg && reg < operand.reg + count;
 	};
 	return covers(inst.dst) || covers(inst.dst2);
 }
+
+class PcIndex {
+public:
+	void Prepare(std::span<const Instruction> instructions) {
+		dense.clear();
+		overflow.clear();
+		if (instructions.empty()) return;
+		uint32_t max_word = 0;
+		for (const auto& inst: instructions) {
+			if ((inst.pc & 3u) == 0u && (inst.pc >> 2u) < DenseWordLimit) {
+				max_word = std::max(max_word, inst.pc >> 2u);
+			}
+		}
+		dense.assign(static_cast<size_t>(max_word) + 1u, InvalidIdx);
+	}
+
+	void BuildFirst(std::span<const Instruction> instructions) {
+		Prepare(instructions);
+		for (uint32_t i = 0; i < instructions.size(); i++) Emplace(instructions[i].pc, i);
+	}
+
+	void Emplace(uint32_t pc, uint32_t value) {
+		if ((pc & 3u) == 0u) {
+			const auto word = pc >> 2u;
+			if (word < dense.size()) {
+				if (dense[word] == InvalidIdx) dense[word] = value;
+				return;
+			}
+		}
+		overflow.try_emplace(pc, value);
+	}
+
+	void Set(uint32_t pc, uint32_t value) {
+		if ((pc & 3u) == 0u) {
+			const auto word = pc >> 2u;
+			if (word < dense.size()) {
+				dense[word] = value;
+				return;
+			}
+		}
+		overflow[pc] = value;
+	}
+
+	[[nodiscard]] uint32_t Find(uint32_t pc) const {
+		if ((pc & 3u) == 0u) {
+			const auto word = pc >> 2u;
+			if (word < dense.size()) return dense[word];
+		}
+		const auto it = overflow.find(pc);
+		return it == overflow.end() ? InvalidIdx : it->second;
+	}
+
+private:
+	std::vector<uint32_t>                dense;
+	std::unordered_map<uint32_t, uint32_t> overflow;
+};
 
 struct Function {
 	std::vector<uint32_t>    code;
@@ -154,18 +252,17 @@ bool WritesScc(const Instruction& inst) {
 	}
 }
 
-bool SccLiveAt(const std::vector<Instruction>& instructions, size_t first, bool at_return) {
-	std::map<uint32_t, size_t> index_of_pc;
-	for (size_t i = 0; i < instructions.size(); i++)
-		index_of_pc[instructions[i].pc] = i;
-	std::vector<bool>   visited(instructions.size(), false);
-	std::vector<size_t> pending {first};
+bool SccLiveAt(const std::vector<Instruction>& instructions, size_t first, bool at_return,
+               const PcIndex& index_of_pc, std::vector<uint8_t>& visited, std::vector<size_t>& pending) {
+	visited.assign(instructions.size(), 0u);
+	pending.clear();
+	pending.push_back(first);
 	while (!pending.empty()) {
 		const auto at = pending.back();
 		pending.pop_back();
 		if (at >= instructions.size()) return true;
-		if (visited[at]) continue;
-		visited[at] = true;
+		if (visited[at] != 0u) continue;
+		visited[at] = 1u;
 		const auto& inst = instructions[at];
 		if (ReadsScc(inst) || IsCall(inst.raw[0])) return true;
 		if (inst.opcode == Opcode::S_SETPC_B64) {
@@ -174,9 +271,9 @@ bool SccLiveAt(const std::vector<Instruction>& instructions, size_t first, bool 
 		}
 		if (WritesScc(inst) || inst.opcode == Opcode::S_ENDPGM) continue;
 		if (IsDirectBranch(inst.opcode)) {
-			const auto target = index_of_pc.find(inst.branch_target);
-			if (target == index_of_pc.end()) return true;
-			pending.push_back(target->second);
+			const auto target = index_of_pc.Find(inst.branch_target);
+			if (target == InvalidIdx) return true;
+			pending.push_back(target);
 			if (inst.opcode == Opcode::S_BRANCH) continue;
 		}
 		pending.push_back(at + 1u);
@@ -235,11 +332,15 @@ bool ReadFunction(uint64_t address, uint32_t return_reg, const ShaderCodeReader&
 		return false;
 	}
 	function.code.resize(next);
-	std::set<uint32_t> starts;
-	for (const auto& inst: function.instructions)
-		starts.insert(inst.pc);
+	const auto code_bytes = next * 4u;
+	std::vector<uint8_t> starts(next, 0u);
 	for (const auto& inst: function.instructions) {
-		if (IsDirectBranch(inst.opcode) && !starts.contains(inst.branch_target)) {
+		if ((inst.pc & 3u) == 0u && (inst.pc >> 2u) < next) starts[inst.pc >> 2u] = 1u;
+	}
+	for (const auto& inst: function.instructions) {
+		if (IsDirectBranch(inst.opcode) &&
+		    (inst.branch_target >= code_bytes || (inst.branch_target & 3u) != 0u ||
+		     starts[inst.branch_target >> 2u] == 0u)) {
 			reason = "shader function branches outside its instruction range";
 			return false;
 		}
@@ -250,9 +351,12 @@ bool ReadFunction(uint64_t address, uint32_t return_reg, const ShaderCodeReader&
 struct CallTarget {
 	uint64_t address;
 	Function function;
+	uint64_t content_key = 0;
+	bool     reads_pc    = false;
 };
 
 struct Call {
+	uint32_t                pc;
 	uint32_t                source_reg;
 	uint32_t                return_reg;
 	bool                    dynamic;
@@ -345,70 +449,114 @@ bool RelocateBranches(std::vector<uint32_t>& code, const Branches& branches,
 	return true;
 }
 
+struct DomWriterKey {
+	uint32_t reg;
+	uint32_t use;
+	uint32_t wave_size;
+
+	bool operator==(const DomWriterKey&) const = default;
+};
+
+struct DomWriterKeyHash {
+	size_t operator()(const DomWriterKey& k) const noexcept {
+		uint64_t x = (uint64_t {k.reg} << 32u) | k.use;
+		x ^= uint64_t {k.wave_size} * 0x9e3779b97f4a7c15ull;
+		x ^= x >> 33u;
+		x *= 0xff51afd7ed558ccdull;
+		x ^= x >> 33u;
+		return static_cast<size_t>(x);
+	}
+};
+
 struct ShaderAnalysis {
 	std::vector<uint32_t> code;
 	Program               program;
-	std::set<uint32_t>    labels;
+	PcIndex               pc_index;
+	std::vector<uint8_t>  label_flags;
 	bool                  has_calls = false;
 	bool                  has_setpc = false;
-	mutable std::map<std::tuple<uint32_t, size_t, uint32_t>, std::optional<size_t>> dominating_writers;
+
+	mutable bool                    preds_valid        = false;
+	mutable bool                    preds_all_in_range = true;
+	mutable std::vector<uint32_t>   pred_offsets;
+	mutable std::vector<uint32_t>   pred_targets;
+	mutable std::vector<uint32_t>   seen_stamp;
+	mutable uint32_t                current_stamp = 0;
+	mutable std::vector<size_t>     pending;
+	mutable std::unordered_map<DomWriterKey, std::optional<size_t>, DomWriterKeyHash> dominating_writers;
+
+	void EnsurePredecessors() const {
+		if (preds_valid) return;
+		preds_valid        = true;
+		preds_all_in_range = true;
+		const auto& instructions = program.instructions;
+		const auto  n            = instructions.size();
+		std::vector<uint32_t> counts(n, 0u);
+		for (size_t i = 0; i < n; i++) {
+			const auto& inst = instructions[i];
+			if (inst.opcode == Opcode::S_ENDPGM || inst.opcode == Opcode::S_SETPC_B64) continue;
+			if (IsDirectBranch(inst.opcode)) {
+				const auto target = pc_index.Find(inst.branch_target);
+				if (target == InvalidIdx) {
+					preds_all_in_range = false;
+				} else {
+					counts[target]++;
+				}
+				if (inst.opcode == Opcode::S_BRANCH) continue;
+			}
+			if (i + 1u < n) counts[i + 1u]++;
+		}
+		pred_offsets.assign(n + 1u, 0u);
+		for (size_t i = 0; i < n; i++) pred_offsets[i + 1u] = pred_offsets[i] + counts[i];
+		pred_targets.resize(pred_offsets[n]);
+		std::vector<uint32_t> write_pos = pred_offsets;
+		for (size_t i = 0; i < n; i++) {
+			const auto& inst = instructions[i];
+			if (inst.opcode == Opcode::S_ENDPGM || inst.opcode == Opcode::S_SETPC_B64) continue;
+			if (IsDirectBranch(inst.opcode)) {
+				const auto target = pc_index.Find(inst.branch_target);
+				if (target != InvalidIdx) pred_targets[write_pos[target]++] = static_cast<uint32_t>(i);
+				if (inst.opcode == Opcode::S_BRANCH) continue;
+			}
+			if (i + 1u < n) pred_targets[write_pos[i + 1u]++] = static_cast<uint32_t>(i);
+		}
+		seen_stamp.assign(n, 0u);
+	}
 };
 
 enum class Definition { None, Writes, Unknown };
 
 template <typename Defines>
-std::optional<size_t> ReachingWriter(const Program& program, size_t use, const Defines& defines) {
-	const auto& instructions = program.instructions;
-	if (use >= instructions.size()) {
-		return {};
-	}
-	std::unordered_map<uint32_t, size_t> index_of_pc;
-	for (size_t i = 0; i < instructions.size(); i++) {
-		index_of_pc.emplace(instructions[i].pc, i);
-	}
-	std::vector<std::vector<size_t>> predecessors(instructions.size());
-	for (size_t i = 0; i < instructions.size(); i++) {
-		const auto& inst = instructions[i];
-		if (inst.opcode == Opcode::S_ENDPGM || inst.opcode == Opcode::S_SETPC_B64) {
-			continue;
-		}
-		if (IsDirectBranch(inst.opcode)) {
-			const auto target = index_of_pc.find(inst.branch_target);
-			if (target == index_of_pc.end()) {
-				return {};
-			}
-			predecessors[target->second].push_back(i);
-			if (inst.opcode == Opcode::S_BRANCH) {
-				continue;
-			}
-		}
-		if (i + 1 < instructions.size()) {
-			predecessors[i + 1].push_back(i);
-		}
-	}
+std::optional<size_t> ReachingWriter(const ShaderAnalysis& analysis, size_t use, const Defines& defines) {
+	const auto& instructions = analysis.program.instructions;
+	if (use >= instructions.size()) return {};
+	analysis.EnsurePredecessors();
+	if (!analysis.preds_all_in_range) return {};
+
+	const uint32_t stamp = ++analysis.current_stamp;
+	auto&          seen  = analysis.seen_stamp;
+	auto&          pend  = analysis.pending;
+	pend.clear();
+	pend.push_back(use);
 	std::optional<size_t> writer;
-	std::vector<bool>     seen(instructions.size(), false);
-	std::vector<size_t>   pending {use};
-	while (!pending.empty()) {
-		const auto i = pending.back();
-		pending.pop_back();
-		if (i == 0) {
-			return {};
-		}
-		for (const auto j: predecessors[i]) {
-			if (seen[j]) {
-				continue;
-			}
-			seen[j] = true;
+
+	while (!pend.empty()) {
+		const auto i = pend.back();
+		pend.pop_back();
+		if (i == 0) return {};
+		const uint32_t begin = analysis.pred_offsets[i];
+		const uint32_t end   = analysis.pred_offsets[i + 1u];
+		for (uint32_t edge = begin; edge < end; edge++) {
+			const size_t j = analysis.pred_targets[edge];
+			if (seen[j] == stamp) continue;
+			seen[j] = stamp;
 			switch (defines(instructions[j])) {
 				case Definition::Unknown: return {};
 				case Definition::Writes:
-					if (writer && *writer != j) {
-						return {};
-					}
+					if (writer && *writer != j) return {};
 					writer = j;
 					break;
-				case Definition::None: pending.push_back(j); break;
+				case Definition::None: pend.push_back(j); break;
 			}
 		}
 	}
@@ -416,11 +564,11 @@ std::optional<size_t> ReachingWriter(const Program& program, size_t use, const D
 }
 
 std::optional<size_t> DominatingWriter(const ShaderAnalysis& analysis, uint32_t reg, size_t use, uint32_t wave_size) {
-	const auto key = std::tuple {reg, use, wave_size};
+	const DomWriterKey key {reg, static_cast<uint32_t>(use), wave_size};
 	if (const auto found = analysis.dominating_writers.find(key); found != analysis.dominating_writers.end()) {
 		return found->second;
 	}
-	const auto writer = ReachingWriter(analysis.program, use, [&](const Instruction& inst) {
+	const auto writer = ReachingWriter(analysis, use, [&](const Instruction& inst) {
 		return Writes(inst, reg, wave_size) ? Definition::Writes : Definition::None;
 	});
 	analysis.dominating_writers.emplace(key, writer);
@@ -429,24 +577,18 @@ std::optional<size_t> DominatingWriter(const ShaderAnalysis& analysis, uint32_t 
 
 std::optional<size_t> SpillWriter(const ShaderAnalysis& analysis, uint32_t vgpr, uint32_t lane, size_t use,
                                   uint32_t wave_size) {
-	const auto key = std::tuple {0x80000000u | (vgpr << 8u) | lane, use, wave_size};
+	const DomWriterKey key {0x80000000u | (vgpr << 8u) | lane, static_cast<uint32_t>(use), wave_size};
 	if (const auto found = analysis.dominating_writers.find(key); found != analysis.dominating_writers.end()) {
 		return found->second;
 	}
-	const auto writer = ReachingWriter(analysis.program, use, [&](const Instruction& inst) {
-		if (!WritesVgpr(inst, vgpr)) {
-			return Definition::None;
-		}
+	const auto writer = ReachingWriter(analysis, use, [&](const Instruction& inst) {
+		if (!WritesVgpr(inst, vgpr)) return Definition::None;
 		const auto written = inst.opcode == Opcode::V_WRITELANE_B32 && inst.dst.reg == vgpr &&
 		                             inst.src1.kind != OperandKind::Null
 		                         ? Immediate(inst.src1)
 		                         : std::nullopt;
-		if (!written) {
-			return Definition::Unknown;
-		}
-		if (*written % wave_size != lane) {
-			return Definition::None;
-		}
+		if (!written) return Definition::Unknown;
+		if (*written % wave_size != lane) return Definition::None;
 		return inst.src0.kind == OperandKind::Sgpr ? Definition::Writes : Definition::Unknown;
 	});
 	analysis.dominating_writers.emplace(key, writer);
@@ -457,9 +599,14 @@ void AnalyzeShader(std::span<const uint32_t> code, ShaderAnalysis& analysis) {
 	analysis.code.assign(code.begin(), code.end());
 	if (std::none_of(code.begin(), code.end(), IsCall)) return;
 	DecodeProgram(analysis.code, analysis.program);
+	analysis.pc_index.BuildFirst(analysis.program.instructions);
+	analysis.label_flags.assign(analysis.program.instructions.size(), 0u);
 	for (const auto& inst: analysis.program.instructions) {
 		analysis.has_calls |= IsCall(inst.raw[0]);
-		if (IsDirectBranch(inst.opcode)) analysis.labels.insert(inst.branch_target);
+		if (IsDirectBranch(inst.opcode)) {
+			const auto idx = analysis.pc_index.Find(inst.branch_target);
+			if (idx != InvalidIdx) analysis.label_flags[idx] = 1u;
+		}
 		analysis.has_setpc |= inst.opcode == Opcode::S_SETPC_B64;
 	}
 }
@@ -469,96 +616,132 @@ bool ReturnsWithEntryValue(const Function& function, uint32_t reg, uint32_t wave
 	if (std::ranges::none_of(instructions, [&](const Instruction& inst) { return Writes(inst, reg, wave_size); })) {
 		return true;
 	}
-	constexpr uint32_t Unknown = UINT32_MAX;
+	constexpr uint8_t UnknownSgpr = 255u;
 	struct State {
-		std::map<uint32_t, uint32_t>                       sgprs;
-		std::map<std::pair<uint32_t, uint32_t>, uint32_t> lanes;
-		bool operator==(const State&) const = default;
-	};
-	const auto sgpr = [](const State& state, uint32_t r) {
-		const auto found = state.sgprs.find(r);
-		return found != state.sgprs.end() ? found->second : r;
-	};
-	const auto join = [&](State& into, const State& from) {
-		State joined;
-		std::set<uint32_t> keys;
-		for (const auto& [r, value]: into.sgprs) keys.insert(r);
-		for (const auto& [r, value]: from.sgprs) keys.insert(r);
-		for (const auto r: keys) {
-			const auto a = sgpr(into, r), b = sgpr(from, r);
-			if (a != r || b != r) joined.sgprs[r] = a == b ? a : Unknown;
+		std::array<uint8_t, 128>              sgprs {};
+		std::vector<std::pair<uint32_t, uint8_t>> lanes;
+
+		State() {
+			for (uint8_t i = 0; i < 128u; i++) sgprs[i] = i;
 		}
-		for (const auto& [lane, value]: into.lanes) {
-			const auto other = from.lanes.find(lane);
-			if (other != from.lanes.end() && other->second == value) joined.lanes[lane] = value;
+
+		[[nodiscard]] uint8_t LookupLane(uint32_t key) const {
+			const auto it = std::lower_bound(lanes.begin(), lanes.end(), key,
+			                                 [](const auto& entry, uint32_t k) { return entry.first < k; });
+			return (it != lanes.end() && it->first == key) ? it->second : UnknownSgpr;
 		}
-		const bool changed = !(joined == into);
-		into               = std::move(joined);
+
+		void SetLane(uint32_t key, uint8_t val) {
+			const auto it = std::lower_bound(lanes.begin(), lanes.end(), key,
+			                                 [](const auto& entry, uint32_t k) { return entry.first < k; });
+			if (it != lanes.end() && it->first == key) {
+				it->second = val;
+			} else {
+				lanes.emplace(it, key, val);
+			}
+		}
+	};
+
+	const auto join = [](State& into, const State& from) {
+		bool changed = false;
+		for (size_t r = 0; r < 128u; r++) {
+			if (into.sgprs[r] != from.sgprs[r] && into.sgprs[r] != UnknownSgpr) {
+				into.sgprs[r] = UnknownSgpr;
+				changed       = true;
+			}
+		}
+		if (!into.lanes.empty()) {
+			size_t       w  = 0;
+			size_t       fi = 0;
+			const size_t fn = from.lanes.size();
+			for (size_t ii = 0; ii < into.lanes.size(); ii++) {
+				const auto key = into.lanes[ii].first;
+				while (fi < fn && from.lanes[fi].first < key) fi++;
+				if (fi < fn && from.lanes[fi].first == key && from.lanes[fi].second == into.lanes[ii].second) {
+					into.lanes[w++] = into.lanes[ii];
+				} else {
+					changed = true;
+				}
+			}
+			into.lanes.resize(w);
+		}
 		return changed;
 	};
-	std::unordered_map<uint32_t, size_t> index_of_pc;
-	for (size_t i = 0; i < instructions.size(); i++) {
-		index_of_pc.emplace(instructions[i].pc, i);
-	}
-	std::vector<std::optional<State>> in(instructions.size());
-	in[0] = State {};
+
+	PcIndex index_of_pc;
+	index_of_pc.BuildFirst(instructions);
+
+	std::vector<State>   in_states(instructions.size());
+	std::vector<uint8_t> has_in(instructions.size(), 0u);
+	has_in[0] = 1u;
 	std::vector<size_t> pending {0};
 	while (!pending.empty()) {
 		const auto i = pending.back();
 		pending.pop_back();
-		auto        state = *in[i];
+		auto        state = in_states[i];
 		const auto& inst  = instructions[i];
 		if (inst.opcode == Opcode::S_SETPC_B64) {
-			if (sgpr(state, reg) != reg) {
-				return false;
-			}
+			if (state.sgprs[reg] != reg) return false;
 			continue;
 		}
 		const auto lane_of = [&](const Operand& operand) -> std::optional<uint32_t> {
 			const auto lane = operand.kind == OperandKind::Null ? std::nullopt : Immediate(operand);
 			return lane ? std::optional<uint32_t> {*lane % wave_size} : std::nullopt;
 		};
-		if ((inst.opcode == Opcode::S_MOV_B32 || inst.opcode == Opcode::S_MOV_B64) && inst.dst.kind == OperandKind::Sgpr &&
-		    inst.src0.kind == OperandKind::Sgpr) {
+		if ((inst.opcode == Opcode::S_MOV_B32 || inst.opcode == Opcode::S_MOV_B64) &&
+		    inst.dst.kind == OperandKind::Sgpr && inst.src0.kind == OperandKind::Sgpr) {
 			const auto words = inst.opcode == Opcode::S_MOV_B64 ? 2u : 1u;
-			std::array<uint32_t, 2> values {};
-			for (uint32_t w = 0; w < words; w++) values[w] = sgpr(state, inst.src0.reg + w);
-			for (uint32_t w = 0; w < words; w++) state.sgprs[inst.dst.reg + w] = values[w];
-		} else if (inst.opcode == Opcode::V_WRITELANE_B32 && inst.dst.kind == OperandKind::Vgpr &&
-		           inst.src0.kind == OperandKind::Sgpr && lane_of(inst.src1)) {
-			state.lanes[{inst.dst.reg, *lane_of(inst.src1)}] = sgpr(state, inst.src0.reg);
-		} else if (inst.opcode == Opcode::V_READLANE_B32 && inst.dst.kind == OperandKind::Sgpr &&
-		           inst.src0.kind == OperandKind::Vgpr && lane_of(inst.src1)) {
-			const auto found = state.lanes.find({inst.src0.reg, *lane_of(inst.src1)});
-			state.sgprs[inst.dst.reg] = found != state.lanes.end() ? found->second : Unknown;
-		} else {
-			for (uint32_t r = 0; r < 128; r++) {
-				if (Writes(inst, r, wave_size)) state.sgprs[r] = Unknown;
+			std::array<uint8_t, 2> values {};
+			for (uint32_t w = 0; w < words; w++) {
+				const auto src = inst.src0.reg + w;
+				values[w]      = src < 128u ? state.sgprs[src] : static_cast<uint8_t>(src);
 			}
-			std::erase_if(state.lanes, [&](const auto& entry) { return WritesVgpr(inst, entry.first.first); });
+			for (uint32_t w = 0; w < words; w++) {
+				if (inst.dst.reg + w < 128u) state.sgprs[inst.dst.reg + w] = values[w];
+			}
+		} else if (inst.opcode == Opcode::V_WRITELANE_B32 && inst.dst.kind == OperandKind::Vgpr &&
+		           inst.src0.kind == OperandKind::Sgpr && inst.src0.reg < 128u) {
+			if (const auto ln = lane_of(inst.src1)) {
+				state.SetLane((inst.dst.reg << 8u) | *ln, state.sgprs[inst.src0.reg]);
+			} else {
+				ForEachWrittenSgpr(inst, wave_size, [&](uint32_t r) {
+					if (r < 128u) state.sgprs[r] = UnknownSgpr;
+				});
+				std::erase_if(state.lanes, [&](const auto& entry) { return WritesVgpr(inst, entry.first >> 8u); });
+			}
+		} else if (inst.opcode == Opcode::V_READLANE_B32 && inst.dst.kind == OperandKind::Sgpr &&
+		           inst.src0.kind == OperandKind::Vgpr && inst.dst.reg < 128u) {
+			if (const auto ln = lane_of(inst.src1)) {
+				state.sgprs[inst.dst.reg] = state.LookupLane((inst.src0.reg << 8u) | *ln);
+			} else {
+				ForEachWrittenSgpr(inst, wave_size, [&](uint32_t r) {
+					if (r < 128u) state.sgprs[r] = UnknownSgpr;
+				});
+				std::erase_if(state.lanes, [&](const auto& entry) { return WritesVgpr(inst, entry.first >> 8u); });
+			}
+		} else {
+			ForEachWrittenSgpr(inst, wave_size, [&](uint32_t r) {
+				if (r < 128u) state.sgprs[r] = UnknownSgpr;
+			});
+			std::erase_if(state.lanes, [&](const auto& entry) { return WritesVgpr(inst, entry.first >> 8u); });
 		}
 		const auto flow = [&](size_t to) {
-			if (to >= instructions.size()) {
-				return;
-			}
-			if (!in[to]) {
-				in[to] = state;
+			if (to >= instructions.size()) return;
+			if (has_in[to] == 0u) {
+				has_in[to]    = 1u;
+				in_states[to] = state;
 				pending.push_back(to);
-			} else if (join(*in[to], state)) {
+			} else if (join(in_states[to], state)) {
 				pending.push_back(to);
 			}
 		};
 		if (IsDirectBranch(inst.opcode)) {
-			const auto target = index_of_pc.find(inst.branch_target);
-			if (target == index_of_pc.end()) {
-				return false;
-			}
-			flow(target->second);
-			if (inst.opcode == Opcode::S_BRANCH) {
-				continue;
-			}
+			const auto target = index_of_pc.Find(inst.branch_target);
+			if (target == InvalidIdx) return false;
+			flow(target);
+			if (inst.opcode == Opcode::S_BRANCH) continue;
 		}
-		flow(i + 1);
+		flow(i + 1u);
 	}
 	return true;
 }
@@ -577,33 +760,38 @@ struct CallSite {
 bool ResolveCalls(const ShaderAnalysis& analysis, uint64_t base,
                   std::span<const uint32_t> user_data, const ShaderCodeReader& read,
                   uint32_t wave_size, std::vector<CallSite>& sites,
-                  std::set<uint32_t>& dependencies, std::string& reason) {
-	const auto& program = analysis.program;
-	const auto& labels  = analysis.labels;
-	std::set<std::pair<uint32_t, uint32_t>> consumed;
+                  std::vector<uint32_t>& dependencies, std::string& reason) {
+	const auto& program     = analysis.program;
+	const auto& label_flags = analysis.label_flags;
+	const auto  n_insts     = program.instructions.size();
+
+	std::array<size_t, 128> first_write;
+	first_write.fill(n_insts);
+	for (size_t i = 0; i < n_insts; i++) {
+		ForEachWrittenSgpr(program.instructions[i], wave_size, [&](uint32_t r) {
+			if (r < 128u && i < first_write[r]) first_write[r] = i;
+		});
+	}
+
+	std::array<uint8_t, 128>                   dep_seen {};
+	std::vector<std::pair<uint32_t, uint32_t>> consumed;
 	const auto resolve = [&](auto&& self, uint32_t reg, size_t before, size_t first, uint32_t depth,
 	                         bool load_memory = false) -> std::optional<uint32_t> {
 		if (reg >= 128 || depth > 32) return {};
-		const bool initial =
-		    reg < user_data.size() &&
-		    std::none_of(
-		        program.instructions.begin(), program.instructions.begin() + before,
-		        [&](const auto& inst) { return Writes(inst, reg, wave_size); });
+		const bool initial = reg < user_data.size() && before <= first_write[reg];
 		if (initial) {
-			dependencies.insert(reg);
-			consumed.emplace(reg, static_cast<uint32_t>(before));
+			dep_seen[reg] = 1u;
+			consumed.emplace_back(reg, static_cast<uint32_t>(before));
 			return user_data[reg];
 		}
 		const auto block_of = [&](size_t at) {
-			while (at > 0 && !labels.contains(program.instructions[at].pc) &&
-			       !IsDirectBranch(program.instructions[at - 1].opcode))
-				--at;
+			while (at > 0 && label_flags[at] == 0u && !IsDirectBranch(program.instructions[at - 1].opcode)) --at;
 			return at;
 		};
 		const auto earlier = [&]() -> std::optional<uint32_t> {
 			const auto writer = load_memory ? DominatingWriter(analysis, reg, before, wave_size) : std::nullopt;
 			if (!writer) return {};
-			consumed.emplace(reg, static_cast<uint32_t>(before));
+			consumed.emplace_back(reg, static_cast<uint32_t>(before));
 			return self(self, reg, *writer + 1u, block_of(*writer), depth + 1, load_memory);
 		};
 		for (size_t i = before; i > first;) {
@@ -615,7 +803,7 @@ bool ResolveCalls(const ShaderAnalysis& analysis, uint64_t base,
 					const auto spill = lane ? SpillWriter(analysis, inst.src0.reg, *lane % wave_size, i, wave_size)
 					                        : std::nullopt;
 					if (!spill) return {};
-					consumed.emplace(VgprHeld + inst.src0.reg, static_cast<uint32_t>(i));
+					consumed.emplace_back(VgprHeld + inst.src0.reg, static_cast<uint32_t>(i));
 					return self(self, program.instructions[*spill].src0.reg, *spill, block_of(*spill), depth + 1,
 					            load_memory);
 				}
@@ -623,8 +811,7 @@ bool ResolveCalls(const ShaderAnalysis& analysis, uint64_t base,
 					const auto pc = base + inst.pc + 4u;
 					return static_cast<uint32_t>(pc >> ((reg - inst.dst.reg) * 32u));
 				}
-				if (load_memory && IsScalarLoad(inst.opcode) &&
-				    inst.src0.kind == OperandKind::Sgpr) {
+				if (load_memory && IsScalarLoad(inst.opcode) && inst.src0.kind == OperandKind::Sgpr) {
 					const auto low    = self(self, inst.src0.reg, i, first, depth + 1, true);
 					const auto high   = self(self, inst.src0.reg + 1u, i, first, depth + 1, true);
 					const auto offset = inst.src1.kind == OperandKind::Sgpr
@@ -641,8 +828,7 @@ bool ResolveCalls(const ShaderAnalysis& analysis, uint64_t base,
 				    inst.dst.kind != OperandKind::Sgpr)
 					return {};
 				if (inst.src0.kind == OperandKind::Sgpr) {
-					return self(self, inst.src0.reg + reg - inst.dst.reg, i, first, depth + 1,
-					            load_memory);
+					return self(self, inst.src0.reg + reg - inst.dst.reg, i, first, depth + 1, load_memory);
 				}
 				if (inst.opcode == Opcode::S_MOV_B32 &&
 				    (inst.src0.kind == OperandKind::LiteralConstant ||
@@ -650,7 +836,7 @@ bool ResolveCalls(const ShaderAnalysis& analysis, uint64_t base,
 					return inst.src0.value;
 				return {};
 			}
-			if (labels.contains(inst.pc)) return earlier();
+			if (label_flags[i] != 0u) return earlier();
 		}
 		return earlier();
 	};
@@ -667,19 +853,18 @@ bool ResolveCalls(const ShaderAnalysis& analysis, uint64_t base,
 					return self(self, inst.src0.reg + reg - inst.dst.reg, i, first, depth + 1);
 				return {};
 			}
-			if (labels.contains(inst.pc)) return {};
+			if (label_flags[i] != 0u) return {};
 		}
 		return {};
 	};
-	for (size_t i = 0; i < program.instructions.size(); i++) {
+	std::vector<uint32_t> table;
+	for (size_t i = 0; i < n_insts; i++) {
 		const auto& inst = program.instructions[i];
 		if (!IsCall(inst.raw[0])) continue;
 		const auto src   = inst.raw[0] & 255u;
 		const auto dst   = (inst.raw[0] >> 16u) & 127u;
 		size_t     first = i;
-		while (first > 0 && !labels.contains(program.instructions[first].pc) &&
-		       !IsDirectBranch(program.instructions[first - 1].opcode))
-			--first;
+		while (first > 0 && label_flags[first] == 0u && !IsDirectBranch(program.instructions[first - 1].opcode)) --first;
 		consumed.clear();
 		const auto low  = resolve(resolve, src, i, first, 0);
 		const auto high = resolve(resolve, src + 1u, i, first, 0);
@@ -687,10 +872,10 @@ bool ResolveCalls(const ShaderAnalysis& analysis, uint64_t base,
 			reason = "shader call uses a special scalar register pair";
 			return false;
 		}
-		const bool         dynamic = !low || !high;
-		std::set<uint64_t> addresses;
+		const bool            dynamic = !low || !high;
+		std::vector<uint64_t> addresses;
 		if (!dynamic) {
-			addresses.insert((uint64_t {*high} << 32u) | *low);
+			addresses.push_back((uint64_t {*high} << 32u) | *low);
 		} else {
 			const auto lo = origin(origin, src, i, first, 0);
 			const auto hi = origin(origin, src + 1u, i, first, 0);
@@ -705,8 +890,7 @@ bool ResolveCalls(const ShaderAnalysis& analysis, uint64_t base,
 			}
 			ShaderBufferResource descriptor;
 			for (uint32_t word = 0; word < 4; ++word) {
-				const auto value =
-				    resolve(resolve, load.src0.reg + word, lo->first, first, 0, true);
+				const auto value = resolve(resolve, load.src0.reg + word, lo->first, first, 0, true);
 				if (!value) {
 					reason = "shader call table descriptor is not statically readable";
 					return false;
@@ -730,7 +914,7 @@ bool ResolveCalls(const ShaderAnalysis& analysis, uint64_t base,
 				if (offset_reg && dst2_reg && *offset_reg >= *dst2_reg &&
 				    *offset_reg < *dst2_reg + wave_size / 32u)
 					break;
-				if (labels.contains(def.pc)) break;
+				if (label_flags[at] != 0u) break;
 			}
 			const uint64_t size = descriptor.GetSize();
 			if (shift < 3u || shift > 16u || size == 0 || size > MaxCallTableBytes ||
@@ -739,7 +923,7 @@ bool ResolveCalls(const ShaderAnalysis& analysis, uint64_t base,
 				reason = "shader call table needs unsupported bounds or addressing";
 				return false;
 			}
-			std::vector<uint32_t> table(size / 4u);
+			table.resize(size / 4u);
 			if (!read(descriptor.Base48(), table)) {
 				reason = "shader call table is not fully mapped";
 				return false;
@@ -750,8 +934,10 @@ bool ResolveCalls(const ShaderAnalysis& analysis, uint64_t base,
 				const uint64_t address =
 				    table[offset / 4u] | (uint64_t {table[offset / 4u + 1u]} << 32u);
 				if (address == 0) continue;
-				addresses.insert(address);
+				addresses.push_back(address);
 			}
+			std::ranges::sort(addresses);
+			addresses.erase(std::ranges::unique(addresses).begin(), addresses.end());
 			if (addresses.size() > MaxCallTableTargets) {
 				reason = "shader call table exceeds the bounded target count (" + std::to_string(addresses.size()) +
 				         " targets in " + std::to_string((size - first_slot + step - 1) / step) + " slots of " +
@@ -759,47 +945,37 @@ bool ResolveCalls(const ShaderAnalysis& analysis, uint64_t base,
 				return false;
 			}
 		}
-		sites.push_back({inst.pc, src, dst, dynamic, {addresses.begin(), addresses.end()},
-		                 {consumed.begin(), consumed.end()}});
+		std::ranges::sort(consumed);
+		consumed.erase(std::ranges::unique(consumed).begin(), consumed.end());
+		sites.push_back({inst.pc, src, dst, dynamic, std::move(addresses), consumed});
+	}
+	for (uint32_t r = 0; r < 128u; r++) {
+		if (dep_seen[r] != 0u) dependencies.push_back(r);
 	}
 	return true;
 }
 
-std::vector<bool> ReachesCall(const Decoder::Program& program, const std::map<uint32_t, Call>& calls) {
-	const auto&                 instructions = program.instructions;
-	std::map<uint32_t, size_t>  index_of_pc;
-	for (size_t i = 0; i < instructions.size(); i++) {
-		index_of_pc[instructions[i].pc] = i;
-	}
-	std::vector<std::vector<size_t>> predecessors(instructions.size());
-	const auto edge = [&](size_t from, size_t to) {
-		if (to < instructions.size()) predecessors[to].push_back(from);
-	};
-	for (size_t i = 0; i < instructions.size(); i++) {
-		const auto& inst = instructions[i];
-		if (inst.opcode == Opcode::S_ENDPGM || inst.opcode == Opcode::S_SETPC_B64) continue;
-		if (IsDirectBranch(inst.opcode)) {
-			if (const auto target = index_of_pc.find(inst.branch_target); target != index_of_pc.end()) {
-				edge(i, target->second);
-			}
-			if (inst.opcode == Opcode::S_BRANCH) continue;
-		}
-		edge(i, i + 1u);
-	}
-	std::vector<bool>   reaches(instructions.size(), false);
-	std::vector<size_t> pending;
-	for (const auto& [pc, call]: calls) {
-		if (const auto at = index_of_pc.find(pc); at != index_of_pc.end() && !reaches[at->second]) {
-			reaches[at->second] = true;
-			pending.push_back(at->second);
+std::vector<uint8_t> ReachesCall(const ShaderAnalysis& analysis, std::span<const Call> calls) {
+	analysis.EnsurePredecessors();
+	const auto           n = analysis.program.instructions.size();
+	std::vector<uint8_t> reaches(n, 0u);
+	std::vector<size_t>  pending;
+	for (const auto& call: calls) {
+		const auto at = analysis.pc_index.Find(call.pc);
+		if (at != InvalidIdx && reaches[at] == 0u) {
+			reaches[at] = 1u;
+			pending.push_back(at);
 		}
 	}
 	while (!pending.empty()) {
 		const auto current = pending.back();
 		pending.pop_back();
-		for (const auto previous: predecessors[current]) {
-			if (!reaches[previous]) {
-				reaches[previous] = true;
+		const uint32_t begin = analysis.pred_offsets[current];
+		const uint32_t end   = analysis.pred_offsets[current + 1u];
+		for (uint32_t edge = begin; edge < end; edge++) {
+			const auto previous = analysis.pred_targets[edge];
+			if (reaches[previous] == 0u) {
+				reaches[previous] = 1u;
 				pending.push_back(previous);
 			}
 		}
@@ -807,8 +983,14 @@ std::vector<bool> ReachesCall(const Decoder::Program& program, const std::map<ui
 	return reaches;
 }
 
+struct PreservedCacheEntry {
+	const std::vector<uint32_t>* code = nullptr;
+	uint32_t                     reg  = 0;
+	bool                         ok   = false;
+};
+
 bool BuildExpansion(const ShaderAnalysis& analysis, uint64_t base,
-                    const std::vector<CallSite>& sites, const std::set<uint32_t>& dependencies,
+                    const std::vector<CallSite>& sites, std::span<const uint32_t> dependencies,
                     const ShaderCodeReader& read, uint32_t wave_size,
                     std::vector<uint32_t>& expanded, std::vector<LongBranch>& long_branches,
                     std::string& reason, std::vector<InlinedCallBody>* bodies = nullptr,
@@ -816,18 +998,22 @@ bool BuildExpansion(const ShaderAnalysis& analysis, uint64_t base,
 	if (bodies != nullptr) bodies->clear();
 	if (runtime != nullptr) *runtime = {};
 	long_branches.clear();
-	const auto&              program = analysis.program;
-	std::map<uint32_t, Call> calls;
-	for (const auto& site: sites) {
+	const auto&       program = analysis.program;
+	std::vector<Call> calls;
+	calls.reserve(sites.size());
+	std::vector<uint32_t> call_for_inst(program.instructions.size(), InvalidIdx);
+	for (size_t s = 0; s < sites.size(); s++) {
+		const auto& site = sites[s];
 		if (site.addresses.size() > MaxCallTargets && runtime == nullptr) {
 			reason = "shader call table exceeds the bounded target count";
 			return false;
 		}
-		Call call {site.source_reg, site.return_reg, site.dynamic, {}};
+		Call call {site.pc, site.source_reg, site.return_reg, site.dynamic, {}};
+		call.targets.reserve(site.addresses.size());
 		std::string unreadable;
 		size_t      left_out = 0;
 		for (const auto address: site.addresses) {
-			CallTarget target {address, {}};
+			CallTarget  target {address, {}};
 			std::string why;
 			if ((address & 3u) != 0 || !ReadFunction(address, site.return_reg, read, target.function, why, wave_size)) {
 				if (why.empty()) why = "shader call target is not DWORD aligned";
@@ -838,6 +1024,10 @@ bool BuildExpansion(const ShaderAnalysis& analysis, uint64_t base,
 				if (left_out++ == 0) unreadable = fmt::format("{} (function at 0x{:x})", why, address);
 				continue;
 			}
+			target.content_key = FunctionContentKey(target.function);
+			target.reads_pc    = std::ranges::any_of(target.function.instructions, [](const Instruction& inst) {
+				return inst.opcode == Opcode::S_GETPC_B64;
+			});
 			call.targets.push_back(std::move(target));
 		}
 		if (call.targets.empty()) {
@@ -851,18 +1041,20 @@ bool BuildExpansion(const ShaderAnalysis& analysis, uint64_t base,
 				     site.pc, left_out, site.addresses.size(), unreadable.c_str());
 			}
 		}
-		calls.emplace(site.pc, std::move(call));
+		const auto ci = analysis.pc_index.Find(site.pc);
+		if (ci != InvalidIdx) call_for_inst[ci] = static_cast<uint32_t>(calls.size());
+		calls.push_back(std::move(call));
 	}
 	const bool has_backedge =
 	    std::any_of(program.instructions.begin(), program.instructions.end(), [](const auto& inst) {
 		    return IsDirectBranch(inst.opcode) && inst.branch_target <= inst.pc;
 	    });
 	if (has_backedge) {
-		const auto reaches_call = ReachesCall(program, calls);
+		const auto reaches_call = ReachesCall(analysis, calls);
 		for (const auto reg: dependencies) {
 			for (size_t i = 0; i < program.instructions.size(); i++) {
 				const auto& inst = program.instructions[i];
-				if (reaches_call[i] && Writes(inst, reg, wave_size)) {
+				if (reaches_call[i] != 0u && Writes(inst, reg, wave_size)) {
 					reason = "shader loop may overwrite a call-target dependency s" +
 					         std::to_string(reg) + " at pc " + std::to_string(inst.pc);
 					return false;
@@ -874,57 +1066,53 @@ bool BuildExpansion(const ShaderAnalysis& analysis, uint64_t base,
 		const auto writes = [&](const Instruction& inst, uint32_t reg) {
 			return reg >= VgprHeld ? WritesVgpr(inst, reg - VgprHeld) : Writes(inst, reg, wave_size);
 		};
-		std::unordered_map<uint32_t, size_t> index_of_pc;
-		for (size_t i = 0; i < program.instructions.size(); i++) {
-			index_of_pc.emplace(program.instructions[i].pc, i);
-		}
-		std::set<std::pair<uint32_t, uint32_t>> consumed;
+		std::vector<std::pair<uint32_t, uint32_t>> consumed;
 		for (const auto& site: sites) {
-			consumed.insert(site.consumed.begin(), site.consumed.end());
+			consumed.insert(consumed.end(), site.consumed.begin(), site.consumed.end());
 		}
-		std::map<std::pair<std::vector<uint32_t>, uint32_t>, bool> preserved;
+		std::ranges::sort(consumed);
+		consumed.erase(std::ranges::unique(consumed).begin(), consumed.end());
+
+		std::unordered_map<uint64_t, std::vector<PreservedCacheEntry>> preserved;
 		const auto overwrite = [&](const CallTarget& target, uint32_t reg) -> const Instruction* {
 			const auto found = std::ranges::find_if(target.function.instructions,
 			                                        [&](const Instruction& inst) { return writes(inst, reg); });
-			if (found == target.function.instructions.end()) {
-				return nullptr;
-			}
+			if (found == target.function.instructions.end()) return nullptr;
 			if (reg < VgprHeld) {
-				const auto key   = std::pair {target.function.code, reg};
-				auto       known = preserved.find(key);
-				if (known == preserved.end()) {
-					known = preserved.emplace(key, ReturnsWithEntryValue(target.function, reg, wave_size)).first;
+				const uint64_t h = target.content_key ^ (uint64_t {reg} * 0x9e3779b97f4a7c15ull);
+				auto&          bucket = preserved[h];
+				for (const auto& entry: bucket) {
+					if (entry.reg == reg && *entry.code == target.function.code) {
+						return entry.ok ? nullptr : &*found;
+					}
 				}
-				if (known->second) {
-					return nullptr;
-				}
+				const bool ok = ReturnsWithEntryValue(target.function, reg, wave_size);
+				bucket.push_back({&target.function.code, reg, ok});
+				if (ok) return nullptr;
 			}
 			return &*found;
 		};
+		std::vector<uint32_t> seen(program.instructions.size(), 0u);
+		uint32_t              reach_stamp = 0;
+		std::vector<size_t>   pending;
 		const auto reaches = [&](size_t from, uint32_t reg, size_t at) {
-			std::vector<bool>   seen(program.instructions.size(), false);
-			std::vector<size_t> pending {from};
+			const uint32_t stamp = ++reach_stamp;
+			pending.clear();
+			pending.push_back(from);
 			while (!pending.empty()) {
 				const auto i = pending.back();
 				pending.pop_back();
-				if (i >= program.instructions.size() || seen[i]) {
-					continue;
-				}
-				seen[i] = true;
-				if (i == at) {
-					return true;
-				}
+				if (i >= program.instructions.size() || seen[i] == stamp) continue;
+				seen[i] = stamp;
+				if (i == at) return true;
 				const auto& inst = program.instructions[i];
 				if (writes(inst, reg) || inst.opcode == Opcode::S_ENDPGM || inst.opcode == Opcode::S_SETPC_B64) {
 					continue;
 				}
 				if (IsDirectBranch(inst.opcode)) {
-					if (const auto target = index_of_pc.find(inst.branch_target); target != index_of_pc.end()) {
-						pending.push_back(target->second);
-					}
-					if (inst.opcode == Opcode::S_BRANCH) {
-						continue;
-					}
+					const auto target = analysis.pc_index.Find(inst.branch_target);
+					if (target != InvalidIdx) pending.push_back(target);
+					if (inst.opcode == Opcode::S_BRANCH) continue;
 				}
 				pending.push_back(i + 1u);
 			}
@@ -933,8 +1121,8 @@ bool BuildExpansion(const ShaderAnalysis& analysis, uint64_t base,
 		const auto name = [](uint32_t reg) {
 			return reg >= VgprHeld ? "v" + std::to_string(reg - VgprHeld) : "s" + std::to_string(reg);
 		};
-		for (auto& [pc, call]: calls) {
-			const auto call_index = index_of_pc.at(pc);
+		for (auto& call: calls) {
+			const auto call_index = analysis.pc_index.Find(call.pc);
 			std::vector<std::pair<uint32_t, uint32_t>> exposed;
 			for (const auto& [reg, at]: consumed) {
 				if (std::ranges::any_of(call.targets, [&](const CallTarget& target) { return overwrite(target, reg); }) &&
@@ -942,9 +1130,7 @@ bool BuildExpansion(const ShaderAnalysis& analysis, uint64_t base,
 					exposed.emplace_back(reg, at);
 				}
 			}
-			if (exposed.empty()) {
-				continue;
-			}
+			if (exposed.empty()) continue;
 			std::vector<CallTarget> kept;
 			std::string             first;
 			for (auto& target: call.targets) {
@@ -962,13 +1148,14 @@ bool BuildExpansion(const ShaderAnalysis& analysis, uint64_t base,
 			}
 			if (!call.dynamic || kept.empty()) {
 				reason = "shader function modifies a call-target dependency (" + first + ", call at pc " +
-				         std::to_string(pc) + ")";
+				         std::to_string(call.pc) + ")";
 				return false;
 			}
 			call.targets = std::move(kept);
 		}
 	}
-	std::vector<uint32_t>                      result;
+	std::vector<uint32_t> result;
+	result.reserve(analysis.code.size() + sites.size() * 64u);
 	const auto address_literal = [&](uint32_t at, uint32_t value) {
 		if (runtime == nullptr) return value;
 		runtime->literals.push_back({at * 4u, static_cast<uint32_t>(runtime->words.size())});
@@ -985,49 +1172,55 @@ bool BuildExpansion(const ShaderAnalysis& analysis, uint64_t base,
 		result.push_back(0xbf06ff00u | reg);
 		result.push_back(address_literal(at, value));
 	};
-	std::map<uint32_t, uint32_t>               main_pc;
+	PcIndex                                    main_pc;
+	main_pc.Prepare(program.instructions);
+	PcIndex                                    local_pc;
+	std::vector<uint32_t>                      returns;
+	std::vector<std::pair<uint32_t, uint32_t>> branches;
 	std::vector<std::pair<uint32_t, uint32_t>> main_branches;
 	Branches                                   relocations;
-	for (const auto& inst: program.instructions) {
-		main_pc[inst.pc] = static_cast<uint32_t>(result.size());
-		const auto found = calls.find(inst.pc);
-		if (found == calls.end()) {
+	std::vector<uint8_t>                       scc_visited;
+	std::vector<size_t>                        scc_pending;
+
+	for (size_t inst_idx = 0; inst_idx < program.instructions.size(); ++inst_idx) {
+		const auto& inst = program.instructions[inst_idx];
+		main_pc.Set(inst.pc, static_cast<uint32_t>(result.size()));
+		const auto call_idx = call_for_inst[inst_idx];
+		if (call_idx == InvalidIdx) {
 			if (inst.opcode == Opcode::S_ENDPGM) {
 				result.push_back(0xbf810000u);
 			} else if (inst.opcode == Opcode::S_GETPC_B64) {
 				if (!EmitOriginalPc(result, inst, base, reason, move_address)) return false;
 			} else {
-				if (IsDirectBranch(inst.opcode))
-					main_branches.emplace_back(result.size(), inst.branch_target);
+				if (IsDirectBranch(inst.opcode)) main_branches.emplace_back(result.size(), inst.branch_target);
 				result.insert(result.end(), inst.raw, inst.raw + inst.word_count);
 			}
 		} else {
-			const auto&           call      = found->second;
-			const uint64_t        return_pc = base + inst.pc + inst.word_count * 4u;
-			std::vector<uint32_t> returns;
-			auto                  emit_target = [&](const CallTarget& target,
-			                                    std::span<const CallTarget* const> aliases = {}) -> bool {
+			const auto&    call      = calls[call_idx];
+			const uint64_t return_pc = base + inst.pc + inst.word_count * 4u;
+			returns.clear();
+			auto emit_target = [&](const CallTarget& target,
+			                       std::span<const CallTarget* const> aliases = {}) -> bool {
 				const auto body_begin = static_cast<uint32_t>(result.size());
 				move_address(call.return_reg, static_cast<uint32_t>(return_pc));
 				move_address(call.return_reg + 1u, static_cast<uint32_t>(return_pc >> 32u));
-				std::map<uint32_t, uint32_t>               local_pc;
-				std::vector<std::pair<uint32_t, uint32_t>> branches;
+				local_pc.Prepare(target.function.instructions);
+				branches.clear();
 				for (const auto& body: target.function.instructions) {
-					const auto at     = static_cast<uint32_t>(result.size());
-					local_pc[body.pc] = at;
+					const auto at = static_cast<uint32_t>(result.size());
+					local_pc.Set(body.pc, at);
 					if (body.opcode == Opcode::S_SETPC_B64) {
 						returns.push_back(at);
 						result.push_back(0xbf820000u);
 					} else if (body.opcode == Opcode::S_GETPC_B64) {
 						if (!EmitOriginalPc(result, body, target.address, reason, move_address)) return false;
 					} else {
-						if (IsDirectBranch(body.opcode))
-							branches.emplace_back(at, body.branch_target);
+						if (IsDirectBranch(body.opcode)) branches.emplace_back(at, body.branch_target);
 						result.insert(result.end(), body.raw, body.raw + body.word_count);
 					}
 				}
-				for (const auto& [at, target]: branches) {
-					relocations.emplace_back(at, local_pc.at(target));
+				for (const auto& [at, target_pc]: branches) {
+					relocations.emplace_back(at, local_pc.Find(target_pc));
 				}
 				if (bodies != nullptr) {
 					bodies->push_back({body_begin * 4u, static_cast<uint32_t>(result.size()) * 4u,
@@ -1037,35 +1230,36 @@ bool BuildExpansion(const ShaderAnalysis& analysis, uint64_t base,
 				return true;
 			};
 			if (call.dynamic) {
-				const auto call_index = static_cast<size_t>(
-				    std::ranges::find(program.instructions, inst.pc, &Instruction::pc) -
-				    program.instructions.begin());
-				const bool after_call = SccLiveAt(program.instructions, call_index + 1u, true);
-				const bool keep_scc   = std::ranges::any_of(call.targets, [&](const CallTarget& target) {
-					return SccLiveAt(target.function.instructions, 0, after_call);
-				});
+				std::vector<PcIndex> target_pcs(call.targets.size());
+				for (size_t ti = 0; ti < call.targets.size(); ti++) {
+					target_pcs[ti].BuildFirst(call.targets[ti].function.instructions);
+				}
+				const bool after_call = SccLiveAt(program.instructions, inst_idx + 1u, true, analysis.pc_index,
+				                                  scc_visited, scc_pending);
+				bool       keep_scc   = false;
+				for (size_t ti = 0; ti < call.targets.size(); ti++) {
+					if (SccLiveAt(call.targets[ti].function.instructions, 0, after_call, target_pcs[ti],
+					              scc_visited, scc_pending)) {
+						keep_scc = true;
+						break;
+					}
+				}
 				const auto select_scc = static_cast<uint32_t>(result.size());
 				if (keep_scc) result.push_back(0xbf850000u);
 				std::vector<std::vector<const CallTarget*>> groups;
 				if (runtime != nullptr) {
 					std::vector<const CallTarget*> ordered;
+					ordered.reserve(call.targets.size());
 					for (const auto& target: call.targets) ordered.push_back(&target);
-					std::ranges::stable_sort(ordered, {}, [](const CallTarget* target) {
-						return FunctionContentKey(target->function);
-					});
+					std::ranges::stable_sort(ordered, {}, [](const CallTarget* target) { return target->content_key; });
 					const auto same_code = [](const Function& a, const Function& b) {
 						return std::ranges::equal(a.instructions, b.instructions, [](const auto& x, const auto& y) {
 							return x.word_count == y.word_count && std::equal(x.raw, x.raw + x.word_count, y.raw);
 						});
 					};
-					const auto reads_pc = [](const Function& function) {
-						return std::ranges::any_of(function.instructions, [](const Instruction& inst) {
-							return inst.opcode == Opcode::S_GETPC_B64;
-						});
-					};
 					for (const auto* target: ordered) {
-						if (!groups.empty() && !reads_pc(target->function) &&
-						    FunctionContentKey(groups.back().front()->function) == FunctionContentKey(target->function) &&
+						if (!groups.empty() && !target->reads_pc && !groups.back().front()->reads_pc &&
+						    groups.back().front()->content_key == target->content_key &&
 						    same_code(groups.back().front()->function, target->function)) {
 							groups.back().push_back(target);
 						} else {
@@ -1107,17 +1301,26 @@ bool BuildExpansion(const ShaderAnalysis& analysis, uint64_t base,
 					result.push_back(0xbf920000u | ShaderCallMissTrapCode);
 					result.push_back(0xbf810000u);
 				}
+				std::vector<std::pair<uint32_t, const CallTarget*>> sorted_high;
+				if (runtime == nullptr) {
+					sorted_high.reserve(call.targets.size());
+					for (const auto& target: call.targets) {
+						sorted_high.emplace_back(static_cast<uint32_t>(target.address >> 32u), &target);
+					}
+					std::ranges::stable_sort(sorted_high, {}, &std::pair<uint32_t, const CallTarget*>::first);
+				}
 				for (uint32_t scc = 0; runtime == nullptr && scc < (keep_scc ? 2u : 1u); ++scc) {
 					if (scc != 0) relocations.emplace_back(select_scc, result.size());
-					std::map<uint32_t, std::vector<const CallTarget*>> groups;
-					for (const auto& target: call.targets)
-						groups[static_cast<uint32_t>(target.address >> 32u)].push_back(&target);
-					for (const auto& [high, targets]: groups) {
+					for (size_t g = 0; g < sorted_high.size();) {
+						const uint32_t high      = sorted_high[g].first;
+						size_t         group_end = g + 1u;
+						while (group_end < sorted_high.size() && sorted_high[group_end].first == high) group_end++;
 						result.push_back(0xbf06ff00u | (call.source_reg + 1u));
 						result.push_back(high);
 						const auto high_miss = static_cast<uint32_t>(result.size());
 						result.push_back(0xbf840000u);
-						for (const auto* target: targets) {
+						for (; g < group_end; ++g) {
+							const auto* target = sorted_high[g].second;
 							result.push_back(0xbf06ff00u | call.source_reg);
 							result.push_back(static_cast<uint32_t>(target->address));
 							const auto low_miss = static_cast<uint32_t>(result.size());
@@ -1137,8 +1340,7 @@ bool BuildExpansion(const ShaderAnalysis& analysis, uint64_t base,
 				for (const auto& target: call.targets)
 					if (!emit_target(target)) return false;
 			}
-			for (const auto at: returns)
-				relocations.emplace_back(at, result.size());
+			for (const auto at: returns) relocations.emplace_back(at, result.size());
 		}
 		if (result.size() > MaxExpandedWords) {
 			reason = "expanded shader exceeds the bounded code size (" +
@@ -1147,12 +1349,12 @@ bool BuildExpansion(const ShaderAnalysis& analysis, uint64_t base,
 		}
 	}
 	for (const auto& [at, target]: main_branches) {
-		const auto found = main_pc.find(target);
-		if (found == main_pc.end()) {
+		const auto found = main_pc.Find(target);
+		if (found == InvalidIdx) {
 			reason = "shader branches outside its instruction range";
 			return false;
 		}
-		relocations.emplace_back(at, found->second);
+		relocations.emplace_back(at, found);
 	}
 	if (!RelocateBranches(result, relocations, long_branches)) return false;
 	expanded = std::move(result);
@@ -1201,6 +1403,7 @@ bool InlineShaderFunctions(std::span<const uint32_t> code, uint64_t base,
 		reason = "shader calls require a known wave size";
 		return false;
 	}
+	if (std::none_of(code.begin(), code.end(), IsCall)) return true;
 	ShaderAnalysis analysis;
 	AnalyzeShader(code, analysis);
 	if (!analysis.has_calls) return true;
@@ -1209,7 +1412,7 @@ bool InlineShaderFunctions(std::span<const uint32_t> code, uint64_t base,
 		return false;
 	}
 	std::vector<CallSite> sites;
-	std::set<uint32_t>    dependencies;
+	std::vector<uint32_t> dependencies;
 	const bool            ok =
 	    ResolveCalls(analysis, base, user_data, read, wave_size, sites, dependencies, reason) &&
 	    BuildExpansion(analysis, base, sites, dependencies, read, wave_size, expanded, long_branches,
@@ -1222,26 +1425,26 @@ bool InlineShaderFunctions(std::span<const uint32_t> code, uint64_t base,
 
 struct ShaderFunctionExpander::Impl {
 	struct Expansion {
-		uint64_t              base            = 0;
-		uint32_t              wave_size       = 0;
-		size_t                user_data_count = 0;
-		std::vector<CallSite> sites;
-		Reads                 reads;
-		Reads                 failed;
-		bool                  ok = false;
-		std::string           reason;
-		std::vector<uint32_t> code;
-		std::vector<LongBranch> long_branches;
+		uint64_t                     base            = 0;
+		uint32_t                     wave_size       = 0;
+		size_t                       user_data_count = 0;
+		std::vector<CallSite>        sites;
+		Reads                        reads;
+		Reads                        failed;
+		bool                         ok = false;
+		std::string                  reason;
+		std::vector<uint32_t>        code;
+		std::vector<LongBranch>      long_branches;
 		std::vector<InlinedCallBody> bodies;
-		ExpansionWords              runtime;
+		ExpansionWords               runtime;
 	};
 	struct Shader {
 		uint64_t               code_hash = 0;
 		ShaderAnalysis         analysis;
 		std::vector<Expansion> expansions;
-		std::vector<uint32_t> consulted;
-		uint32_t              consulted_wave  = 0;
-		bool                  consulted_known = false;
+		std::vector<uint32_t>  consulted;
+		uint32_t               consulted_wave  = 0;
+		bool                   consulted_known = false;
 	};
 	static constexpr size_t MaxExpansions = 8;
 
@@ -1330,7 +1533,7 @@ bool ShaderFunctionExpander::Expand(std::span<const uint32_t> code, uint64_t bas
 		return false;
 	}
 	std::vector<CallSite> sites;
-	std::set<uint32_t>    dependencies;
+	std::vector<uint32_t> dependencies;
 	if (!ResolveCalls(analysis, base, user_data, read, wave_size, sites, dependencies, reason)) {
 		shader.consulted_known = false;
 		return false;

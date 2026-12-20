@@ -1,3 +1,4 @@
+#include "graphics/host_gpu/renderer/deviceFaultReport.h"
 #include "common/assert.h"
 #include "common/common.h"
 #include "common/emulatorConfig.h"
@@ -941,6 +942,22 @@ static vk::Device VulkanCreateDevice(GraphicContext&          graphics,
 			graphics.present_fences_enabled = true;
 		}
 	}
+#if defined(ANYPS5_KYTY)
+	vk::PhysicalDeviceFaultFeaturesEXT fault_enabled {};
+	if (DeviceFault::Requested()) {
+		if (HasExtension(available_extensions, VK_EXT_DEVICE_FAULT_EXTENSION_NAME)) {
+			vk::PhysicalDeviceFeatures2 supported_fault {.pNext = &fault_enabled};
+			physical_device.getFeatures2(&supported_fault);
+			if (fault_enabled.deviceFault) {
+				fault_enabled.deviceFaultVendorBinary &= DeviceFault::BinaryRequested();
+				device_extensions.push_back(VK_EXT_DEVICE_FAULT_EXTENSION_NAME);
+			}
+		}
+		std::fprintf(stderr, "[kyty-device-fault] extension=%s binary_feature=%u\n",
+		             fault_enabled.deviceFault ? "enabled" : "unavailable",
+		             fault_enabled.deviceFault && fault_enabled.deviceFaultVendorBinary ? 1u : 0u);
+	}
+#endif
 	const auto                 extension_count = static_cast<uint32_t>(device_extensions.size());
 	const vk::DeviceCreateInfo create_info {.queueCreateInfoCount    = queue_create_count,
 	                                        .pQueueCreateInfos       = queue_create_infos.data(),
@@ -1021,6 +1038,11 @@ static vk::Device VulkanCreateDevice(GraphicContext&          graphics,
 		auto& device_info       = create.get<vk::DeviceCreateInfo>();
 		interlock_enabled.pNext = const_cast<void*>(device_info.pNext);
 		device_info.pNext       = &interlock_enabled;
+	}
+	if (fault_enabled.deviceFault) {
+		auto& device_info   = create.get<vk::DeviceCreateInfo>();
+		fault_enabled.pNext = const_cast<void*>(device_info.pNext);
+		device_info.pNext   = &fault_enabled;
 	}
 	vk::PhysicalDeviceExtendedDynamicState3FeaturesEXT dynamic_depth_clip {.extendedDynamicState3DepthClipEnable = VK_TRUE};
 	if (graphics.dynamic_depth_clip_enabled) {

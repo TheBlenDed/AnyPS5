@@ -368,7 +368,7 @@ struct EmitterState {
 	std::map<LiveFormatHelperKey, LiveFormatHelperEntry> live_format_helpers;
 	std::map<std::array<uint32_t, 4>, uint32_t>      live_format_binding_values;
 	std::map<ImageHeapHelperKey, uint32_t>           image_heap_helpers;
-	std::map<std::array<uint32_t, 4>, uint32_t>        indirect_buffer_load_functions;
+	std::map<std::array<uint32_t, 5>, uint32_t>        indirect_buffer_load_functions;
 	uint32_t                                         bvh_intersect_function  = 0;
 	uint32_t                                         bvh_triangle_function   = 0;
 	int32_t                                          bvh_guest_lanes         = -1;

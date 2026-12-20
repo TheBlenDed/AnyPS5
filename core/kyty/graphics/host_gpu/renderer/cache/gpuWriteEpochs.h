@@ -1,6 +1,8 @@
 #ifndef EMULATOR_SRC_GRAPHICS_HOST_GPU_RENDERER_CACHE_GPUWRITEEPOCHS_H_
 #define EMULATOR_SRC_GRAPHICS_HOST_GPU_RENDERER_CACHE_GPUWRITEEPOCHS_H_
 
+#include "graphics/host_gpu/sparseArray.h"
+
 #include <bit>
 #include <cstddef>
 #include <cstdint>
@@ -19,7 +21,7 @@ public:
 	    : m_region_count(region_count),
 	      m_region_size(region_size),
 	      m_journal_mask(journal_capacity - 1),
-	      m_region_epochs(std::make_unique<uint64_t[]>(region_count)),
+	      m_region_epochs(region_count),
 	      m_journal(journal_capacity) {
 		if (region_size == 0 || journal_capacity == 0 || !std::has_single_bit(journal_capacity)) {
 			std::abort();
@@ -58,7 +60,7 @@ public:
 		const uint64_t gen              = ++m_generation;
 		m_journal[gen & m_journal_mask] = {.generation = gen, .begin = vaddr, .end = end, .global = false};
 		for (uint64_t r = first; r <= last; ++r) {
-			m_region_epochs[r] = gen;
+			m_region_epochs.Store(r, gen);
 		}
 	}
 
@@ -78,7 +80,7 @@ public:
 		}
 		bool region_dirty = false;
 		for (uint64_t r = first; r <= last; ++r) {
-			if (m_region_epochs[r] > epoch) {
+			if (m_region_epochs.Load(r) > epoch) {
 				region_dirty = true;
 				break;
 			}
@@ -131,9 +133,9 @@ private:
 
 	size_t                      m_region_count = 0;
 	uint64_t                    m_region_size  = 0;
-	size_t                      m_journal_mask = 0;
-	std::unique_ptr<uint64_t[]> m_region_epochs;
-	std::vector<Record>         m_journal;
+	size_t                        m_journal_mask = 0;
+	SparseDynamicArray<uint64_t>  m_region_epochs;
+	std::vector<Record>           m_journal;
 	uint64_t                    m_generation   = 0;
 	uint64_t                    m_global_epoch = 0;
 };

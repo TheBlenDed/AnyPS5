@@ -333,6 +333,7 @@ void DisplayWindow::UpdateTitle() {
     static auto fpsStart = std::chrono::steady_clock::now();
     static std::uint64_t fpsFrames = 0;
     static double currentFps = 0.0;
+    static const bool externalMonitor = std::getenv("ANYPS5_EXTERNAL_MONITOR") != nullptr;
     const auto now = std::chrono::steady_clock::now();
     frame_watchdog::Beat();
     frameNum++;
@@ -345,7 +346,7 @@ void DisplayWindow::UpdateTitle() {
         fpsFrames = 0;
         fpsWindowClosed = true;
     }
-    if (WindowTitleUpdate::ShouldPush(frameNum, fpsWindowClosed)) {
+    if (!externalMonitor && WindowTitleUpdate::ShouldPush(frameNum, fpsWindowClosed)) {
         char text[160];
         std::snprintf(text, sizeof(text), "%s | FPS: %.2f (%llu)", title.value, currentFps, static_cast<unsigned long long>(frameNum));
         SDL_SetWindowTitle(window, text);

@@ -6,6 +6,7 @@
 #include "graphics/host_gpu/pageManager.h"
 #include "graphics/host_gpu/rangeSet.h"
 #include "graphics/host_gpu/regionManager.h"
+#include "graphics/host_gpu/sparseArray.h"
 #include "graphics/host_gpu/trackerTrace.h"
 
 #include <algorithm>
@@ -780,8 +781,8 @@ private:
 	CommandBlocks     m_command_blocks;
 	CommandBlocks     m_segment_blocks;
 
-	std::unique_ptr<std::atomic<RegionManager*>[]> m_regions;
-	std::vector<std::unique_ptr<RegionManager>>    m_region_storage;
+	SparseAtomicArray<RegionManager*, REGION_COUNT> m_regions;
+	std::vector<std::unique_ptr<RegionManager>>     m_region_storage;
 	std::mutex                                     m_region_mutex;
 	PageManager&                                   m_page_manager;
 };

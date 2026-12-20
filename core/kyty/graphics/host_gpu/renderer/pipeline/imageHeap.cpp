@@ -1439,9 +1439,11 @@ void ImageHeap::Requeue() {
 
 void ImageHeap::TakeChanges() {
 	m_changes.clear();
+	if (!Image::heap_changes_pending.load(std::memory_order_acquire)) return;
 	{
 		std::scoped_lock lock {Image::heap_mutex};
 		std::swap(m_changes, Image::heap_changes);
+		Image::heap_changes_pending.store(false, std::memory_order_release);
 	}
 	std::ranges::sort(m_changes, [](const Image::HeapChange& a, const Image::HeapChange& b) {
 		return a.serial != b.serial ? a.serial < b.serial : (!a.layout_only && b.layout_only);
@@ -3572,6 +3574,7 @@ void ImageHeap::Commit(CommandBuffer& buffer, vk::PipelineBindPoint bind_point,
 		if (!keep.empty()) {
 			std::scoped_lock lock {Image::heap_mutex};
 			Image::heap_changes.insert(Image::heap_changes.end(), keep.begin(), keep.end());
+			Image::heap_changes_pending.store(true, std::memory_order_release);
 		}
 	}
 	if (!m_away.empty()) {
@@ -3618,6 +3621,7 @@ void ImageHeap::UnmapMemory(uint64_t address, uint64_t size) {
 	{
 		std::scoped_lock lock {Image::heap_mutex};
 		std::ranges::copy_if(m_changes, std::back_inserter(Image::heap_changes), other);
+		Image::heap_changes_pending.store(!Image::heap_changes.empty(), std::memory_order_release);
 	}
 	std::erase_if(m_changes, other);
 	std::scoped_lock lock {m_mutex};

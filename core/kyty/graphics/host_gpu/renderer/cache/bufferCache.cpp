@@ -5269,7 +5269,7 @@ void BufferCache::ForgetBlocks(const GuestMirror::Runs& runs, bool age_eviction)
 	const auto epoch = m_registration_epoch.load(std::memory_order_relaxed) + 1;
 	for (const auto& [begin, end]: runs) {
 		for (auto region = begin / TRACKER_REGION_SIZE; region * TRACKER_REGION_SIZE < end; ++region) {
-			m_region_registrations[region].store(epoch, std::memory_order_release);
+			m_region_registrations.Store(region, epoch, std::memory_order_release);
 		}
 	}
 	m_registration_epoch.store(epoch, std::memory_order_release);

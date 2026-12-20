@@ -6,6 +6,7 @@
 #include "common/threadSafety.h"
 #include "graphics/host_gpu/memoryTracker.h"
 #include "graphics/host_gpu/rangeSet.h"
+#include "graphics/host_gpu/sparseArray.h"
 #include "graphics/host_gpu/renderer/cache/faultManager.h"
 #include "graphics/host_gpu/renderer/cache/guestHostView.h"
 #include "graphics/host_gpu/renderer/cache/guestMirror.h"
@@ -536,9 +537,8 @@ private:
 	GraphicContext&                                   m_graphics;
 	CommandScheduler&                                 m_scheduler;
 	RenderContext*                                    m_resources = nullptr;
-	std::atomic<uint64_t>                             m_registration_epoch {1};
-	std::unique_ptr<std::atomic<uint64_t>[]> m_region_registrations =
-	    std::make_unique<std::atomic<uint64_t>[]>(TRACKER_ADDRESS_SIZE / TRACKER_REGION_SIZE);
+	std::atomic<uint64_t>                                                           m_registration_epoch {1};
+	SparseAtomicArray<uint64_t, TRACKER_ADDRESS_SIZE / TRACKER_REGION_SIZE>         m_region_registrations;
 	FaultManager                                      m_fault_manager;
 	Buffer                                            m_gds_buffer;
 	std::vector<uint32_t>                             m_residency_words;

@@ -16,59 +16,36 @@ class RangeSet final {
 public:
 	bool Add(uint64_t address, uint64_t size) {
 		const auto end = End(address, size);
-		auto first = LowerBound(address);
-		if (first != Pos {} && At(Prev(first)).end >= address) {
-			first = Prev(first);
-			if (At(first).begin <= address && At(first).end >= end) {
+		if (m_count != 0) {
+			if (address == m_max_end) {
+				++m_version;
+				m_blocks.back().back().end = end;
+				m_max_end                  = end;
+				return true;
+			}
+			if (const auto& last_iv = m_blocks.back().back();
+			    address >= last_iv.begin && end <= last_iv.end) {
 				return false;
 			}
-		} else if (first != EndPos() && At(first).begin == address && At(first).end >= end) {
-			return false;
 		}
-		++m_version;
-		uint64_t begin = address;
-		uint64_t last  = end;
-		auto     it    = first;
-		for (; it != EndPos() && At(it).begin <= last; it = Next(it)) {
-			begin = std::min(begin, At(it).begin);
-			last  = std::max(last, At(it).end);
-		}
-		const Interval merged {begin, last};
-		Replace(first, it, &merged, 1);
-		return true;
+		return AddSlow(address, end);
 	}
 
 	bool Subtract(uint64_t address, uint64_t size) {
-		const auto end   = End(address, size);
-		auto       first = LowerBound(address);
-		if (first != Pos {} && At(Prev(first)).end > address) {
-			first = Prev(first);
-		}
-		auto last = first;
-		while (last != EndPos() && At(last).begin < end) {
-			last = Next(last);
-		}
-		if (first == last) {
+		const auto end = End(address, size);
+		if (m_count == 0 || end <= m_min_begin || address >= m_max_end) {
 			return false;
 		}
-		++m_version;
-		Interval parts[2];
-		size_t   count = 0;
-		if (At(first).begin < address) {
-			parts[count++] = {At(first).begin, address};
-		}
-		if (const auto tail = At(Prev(last)).end; tail > end) {
-			parts[count++] = {end, tail};
-		}
-		Replace(first, last, parts, count);
-		return true;
+		return SubtractSlow(address, end);
 	}
 
 	void Clear() {
 		++m_version;
 		m_blocks.clear();
 		m_heads.clear();
-		m_count = 0;
+		m_count     = 0;
+		m_min_begin = 0;
+		m_max_end   = 0;
 	}
 
 	[[nodiscard]] uint64_t Version() const noexcept { return m_version; }
@@ -84,46 +61,48 @@ public:
 
 	[[nodiscard]] bool Intersects(uint64_t address, uint64_t size) const {
 		const auto end = End(address, size);
-		const auto it  = LowerBound(address);
-		if (it != Pos {} && At(Prev(it)).end > address) {
-			return true;
+		if (m_count == 0 || end <= m_min_begin || address >= m_max_end) {
+			return false;
 		}
-		return it != EndPos() && At(it).begin < end;
+		return IntersectsSlow(address, end);
 	}
 
 	[[nodiscard]] bool Intersects(uint64_t address, uint64_t size, uint64_t& gap_begin,
 	                              uint64_t& gap_end) const {
 		const auto end = End(address, size);
-		const auto it  = LowerBound(address);
-		gap_begin      = 0;
-		if (it != Pos {}) {
-			const auto previous = At(Prev(it)).end;
-			if (previous > address) {
-				return true;
-			}
-			gap_begin = previous;
+		if (m_count == 0) {
+			gap_begin = 0;
+			gap_end   = UINT64_MAX;
+			return false;
 		}
-		if (it != EndPos() && At(it).begin < end) {
-			return true;
+		if (end <= m_min_begin) {
+			gap_begin = 0;
+			gap_end   = m_min_begin;
+			return false;
 		}
-		gap_end = it != EndPos() ? At(it).begin : UINT64_MAX;
-		return false;
+		if (address >= m_max_end) {
+			gap_begin = m_max_end;
+			gap_end   = UINT64_MAX;
+			return false;
+		}
+		return IntersectsGapSlow(address, end, gap_begin, gap_end);
 	}
 
 	[[nodiscard]] bool Contains(uint64_t address, uint64_t size) const {
 		const auto end = End(address, size);
-		const auto it  = UpperBound(address);
-		if (it == Pos {}) {
+		if (m_count == 0 || address < m_min_begin || end > m_max_end) {
 			return false;
 		}
-		const auto& range = At(Prev(it));
-		return range.begin <= address && range.end >= end;
+		return ContainsSlow(address, end);
 	}
 
 	template <typename Func>
 	void ForEachInRange(uint64_t address, uint64_t size, Func&& func) const {
 		const auto end = End(address, size);
-		auto       it  = UpperBound(address);
+		if (m_count == 0 || end <= m_min_begin || address >= m_max_end) {
+			return;
+		}
+		auto it = UpperBound(address);
 		if (it != Pos {}) {
 			it = Prev(it);
 		}
@@ -151,6 +130,111 @@ private:
 		size_t index = 0;
 		bool   operator==(const Pos& other) const = default;
 	};
+
+	[[gnu::noinline]] bool AddSlow(uint64_t address, uint64_t end) {
+		if (m_count == 0) {
+			++m_version;
+			m_blocks.emplace_back(1, Interval {address, end});
+			m_heads.push_back(address);
+			m_min_begin = address;
+			m_max_end   = end;
+			m_count     = 1;
+			return true;
+		}
+		if (address > m_max_end) {
+			++m_version;
+			auto& back_block = m_blocks.back();
+			back_block.push_back(Interval {address, end});
+			++m_count;
+			m_max_end = end;
+			if (back_block.size() > BlockMax) {
+				Fix(m_blocks.size() - 1);
+			}
+			return true;
+		}
+		auto first = LowerBound(address);
+		if (first != Pos {} && At(Prev(first)).end >= address) {
+			first = Prev(first);
+			if (At(first).begin <= address && At(first).end >= end) {
+				return false;
+			}
+		} else if (first != EndPos() && At(first).begin == address && At(first).end >= end) {
+			return false;
+		}
+		++m_version;
+		uint64_t begin = address;
+		uint64_t last  = end;
+		auto     it    = first;
+		for (; it != EndPos() && At(it).begin <= last; it = Next(it)) {
+			begin = std::min(begin, At(it).begin);
+			last  = std::max(last, At(it).end);
+		}
+		const Interval merged {begin, last};
+		Replace(first, it, &merged, 1);
+		return true;
+	}
+
+	[[gnu::noinline]] bool SubtractSlow(uint64_t address, uint64_t end) {
+		auto first = LowerBound(address);
+		if (first != Pos {} && At(Prev(first)).end > address) {
+			first = Prev(first);
+		}
+		auto last = first;
+		while (last != EndPos() && At(last).begin < end) {
+			last = Next(last);
+		}
+		if (first == last) {
+			return false;
+		}
+		++m_version;
+		Interval parts[2];
+		size_t   count = 0;
+		if (At(first).begin < address) {
+			parts[count++] = {At(first).begin, address};
+		}
+		if (const auto tail = At(Prev(last)).end; tail > end) {
+			parts[count++] = {end, tail};
+		}
+		Replace(first, last, parts, count);
+		return true;
+	}
+
+	[[nodiscard]] [[gnu::noinline]] bool IntersectsSlow(uint64_t address, uint64_t end) const {
+		const auto it = LowerBound(address);
+		if (it != Pos {} && At(Prev(it)).end > address) {
+			return true;
+		}
+		return it != EndPos() && At(it).begin < end;
+	}
+
+	[[nodiscard]] [[gnu::noinline]] bool IntersectsGapSlow(uint64_t address, uint64_t end,
+	                                                            uint64_t& gap_begin,
+	                                                            uint64_t& gap_end) const {
+		const auto it = LowerBound(address);
+		gap_begin     = 0;
+		if (it != Pos {}) {
+			const auto previous = At(Prev(it)).end;
+			if (previous > address) {
+				return true;
+			}
+			gap_begin = previous;
+		}
+		if (it != EndPos() && At(it).begin < end) {
+			return true;
+		}
+		gap_end = it != EndPos() ? At(it).begin : UINT64_MAX;
+		return false;
+	}
+
+	[[nodiscard]] [[gnu::noinline]] bool ContainsSlow(uint64_t address, uint64_t end) const {
+		const auto it = UpperBound(address);
+		if (it == Pos {}) {
+			return false;
+		}
+		const auto& range = At(Prev(it));
+		return range.begin <= address && range.end >= end;
+	}
+
 	[[nodiscard]] Pos             EndPos() const { return {m_blocks.size(), 0}; }
 	[[nodiscard]] const Interval& At(Pos pos) const { return m_blocks[pos.block][pos.index]; }
 	[[nodiscard]] Pos             Next(Pos pos) const {
@@ -160,7 +244,18 @@ private:
 		return pos.index != 0 ? Pos {pos.block, pos.index - 1}
 		                      : Pos {pos.block - 1, m_blocks[pos.block - 1].size() - 1};
 	}
-	[[nodiscard]] Pos LowerBound(uint64_t address) const {
+	[[nodiscard]] [[gnu::noinline]] Pos LowerBound(uint64_t address) const {
+		if (m_blocks.empty()) {
+			return {};
+		}
+		if (m_blocks.size() == 1) {
+			const auto& ranges = m_blocks[0];
+			const auto  index  = static_cast<size_t>(
+                std::lower_bound(ranges.begin(), ranges.end(), address,
+                                 [](const Interval& range, uint64_t value) { return range.begin < value; }) -
+                ranges.begin());
+			return index < ranges.size() ? Pos {0, index} : Pos {1, 0};
+		}
 		const auto block = static_cast<size_t>(
 		    std::lower_bound(m_heads.begin(), m_heads.end(), address) - m_heads.begin());
 		if (block == 0) {
@@ -173,7 +268,18 @@ private:
             ranges.begin());
 		return index < ranges.size() ? Pos {block - 1, index} : Pos {block, 0};
 	}
-	[[nodiscard]] Pos UpperBound(uint64_t address) const {
+	[[nodiscard]] [[gnu::noinline]] Pos UpperBound(uint64_t address) const {
+		if (m_blocks.empty()) {
+			return {};
+		}
+		if (m_blocks.size() == 1) {
+			const auto& ranges = m_blocks[0];
+			const auto  index  = static_cast<size_t>(
+                std::upper_bound(ranges.begin(), ranges.end(), address,
+                                 [](uint64_t value, const Interval& range) { return value < range.begin; }) -
+                ranges.begin());
+			return index < ranges.size() ? Pos {0, index} : Pos {1, 0};
+		}
 		const auto block = static_cast<size_t>(
 		    std::upper_bound(m_heads.begin(), m_heads.end(), address) - m_heads.begin());
 		if (block == 0) {
@@ -187,7 +293,7 @@ private:
 		return index < ranges.size() ? Pos {block - 1, index} : Pos {block, 0};
 	}
 
-	void Replace(Pos first, Pos last, const Interval* items, size_t count) {
+	[[gnu::noinline]] void Replace(Pos first, Pos last, const Interval* items, size_t count) {
 		if (m_blocks.empty()) {
 			if (count == 0) {
 				return;
@@ -196,6 +302,7 @@ private:
 			m_heads.push_back(items[0].begin);
 			m_count = count;
 			Fix(0);
+			SyncBounds();
 			return;
 		}
 		const auto at_end = [&](Pos& pos) {
@@ -209,16 +316,20 @@ private:
 			last = {last.block - 1, m_blocks[last.block - 1].size()};
 		}
 		if (first.block == last.block) {
-			auto& block = m_blocks[first.block];
-			m_count     = m_count - (last.index - first.index) + count;
-			if (count == last.index - first.index) {
-				std::copy(items, items + count, block.begin() + static_cast<ptrdiff_t>(first.index));
-			} else {
-				block.erase(block.begin() + static_cast<ptrdiff_t>(first.index),
+			auto&        block     = m_blocks[first.block];
+			const size_t old_count = last.index - first.index;
+			m_count                = m_count - old_count + count;
+			const size_t common    = std::min(old_count, count);
+			std::copy(items, items + common, block.begin() + static_cast<ptrdiff_t>(first.index));
+			if (count < old_count) {
+				block.erase(block.begin() + static_cast<ptrdiff_t>(first.index + count),
 				            block.begin() + static_cast<ptrdiff_t>(last.index));
-				block.insert(block.begin() + static_cast<ptrdiff_t>(first.index), items, items + count);
+			} else if (count > old_count) {
+				block.insert(block.begin() + static_cast<ptrdiff_t>(first.index + old_count),
+				             items + old_count, items + count);
 			}
 			Fix(first.block);
+			SyncBounds();
 			return;
 		}
 		auto&  head_block = m_blocks[first.block];
@@ -237,9 +348,20 @@ private:
 		              m_heads.begin() + static_cast<ptrdiff_t>(last.block));
 		Fix(first.block + 1);
 		Fix(first.block);
+		SyncBounds();
 	}
 
-	void Fix(size_t b) {
+	void SyncBounds() noexcept {
+		if (m_blocks.empty()) {
+			m_min_begin = 0;
+			m_max_end   = 0;
+		} else {
+			m_min_begin = m_blocks.front().front().begin;
+			m_max_end   = m_blocks.back().back().end;
+		}
+	}
+
+	[[gnu::noinline]] void Fix(size_t b) {
 		if (m_blocks[b].empty()) {
 			m_blocks.erase(m_blocks.begin() + static_cast<ptrdiff_t>(b));
 			m_heads.erase(m_heads.begin() + static_cast<ptrdiff_t>(b));
@@ -279,8 +401,10 @@ private:
 
 	std::vector<Intervals> m_blocks;
 	std::vector<uint64_t>  m_heads;
-	size_t                 m_count   = 0;
-	uint64_t               m_version = 0;
+	size_t                 m_count     = 0;
+	uint64_t               m_version   = 0;
+	uint64_t               m_min_begin = 0;
+	uint64_t               m_max_end   = 0;
 };
 
 }

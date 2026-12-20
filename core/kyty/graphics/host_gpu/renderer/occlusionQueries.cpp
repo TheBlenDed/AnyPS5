@@ -28,11 +28,13 @@ constexpr uint32_t PoolCapacity = 16384;
 
 constexpr uint32_t MaxGpuDumps = 65536;
 
-constexpr uint64_t PageBits  = 12;
-constexpr uint64_t ChunkBits = 6;
+constexpr uint64_t PageBits        = 12;
+constexpr uint64_t ChunkBits       = 6;
+constexpr uint64_t PageOffsetMask  = (uint64_t {1} << PageBits) - 1u;
+constexpr size_t   PendingPageMask = 4096u - 1u;
 
-[[nodiscard]] size_t PageSlot(uint64_t page, size_t count) {
-	return static_cast<size_t>((page ^ (page >> 12u)) % count);
+[[nodiscard]] size_t PageSlot(uint64_t page) noexcept {
+	return static_cast<size_t>((page ^ (page >> PageBits)) & PendingPageMask);
 }
 
 [[nodiscard]] uint64_t PageChunks(uint64_t page, uint64_t address, uint64_t size) {
@@ -371,8 +373,10 @@ void OcclusionQueries::NotePendingPages(uint64_t address, uint64_t seq) {
 		m_pending_low  = std::min(m_pending_low, address);
 		m_pending_high = std::max(m_pending_high, end);
 	}
+	static_assert(PendingPageCount == PendingPageMask + 1u);
+	static_assert((PendingPageCount & PendingPageMask) == 0u);
 	for (auto page = address >> PageBits; page <= (end - 1u) >> PageBits; page++) {
-		auto& entry = m_pending_pages[PageSlot(page, m_pending_pages.size())];
+		auto& entry = m_pending_pages[PageSlot(page)];
 		if (entry.page != page) {
 			if (entry.last_seq > published) {
 				m_evicted_seq = std::max(m_evicted_seq, entry.last_seq);
@@ -397,18 +401,32 @@ bool OcclusionQueries::MayReadPendingDump(uint64_t address, uint64_t size) const
 		return true;
 	}
 	const auto first = address >> PageBits;
-	const auto last  = (address + size - 1u) >> PageBits;
-	if (last - first >= m_pending_pages.size()) {
+	const auto end   = address + size;
+	const auto last  = (end - 1u) >> PageBits;
+	if (last - first >= PendingPageCount) {
 		return true;
 	}
-	for (auto page = first; page <= last; page++) {
-		const auto& entry = m_pending_pages[PageSlot(page, m_pending_pages.size())];
-		if (entry.page == page && entry.last_seq > published &&
-		    (entry.chunks & PageChunks(page, address, size)) != 0) {
+	const auto* pages     = m_pending_pages.data();
+	const auto  hit_entry = [&](uint64_t page, uint64_t mask) noexcept {
+		const auto& entry = pages[PageSlot(page)];
+		return entry.page == page && entry.last_seq > published && (entry.chunks & mask) != 0u;
+	};
+	const auto lo = (address & PageOffsetMask) >> ChunkBits;
+	const auto hi = ((end - 1u) & PageOffsetMask) >> ChunkBits;
+	if (first == last) {
+		const auto mask = (~uint64_t {0} >> (63u - (hi - lo))) << lo;
+		return hit_entry(first, mask);
+	}
+	if (hit_entry(first, ~uint64_t {0} << lo)) {
+		return true;
+	}
+	for (auto page = first + 1u; page < last; page++) {
+		const auto& entry = pages[PageSlot(page)];
+		if (entry.page == page && entry.last_seq > published && entry.chunks != 0u) {
 			return true;
 		}
 	}
-	return false;
+	return hit_entry(last, ~uint64_t {0} >> (63u - hi));
 }
 
 void OcclusionQueries::WaitAndPublish(uint64_t tick) {

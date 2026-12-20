@@ -4,6 +4,7 @@
 #include "graphics/host_gpu/renderer/pipeline/descriptors.h"
 #include "graphics/host_gpu/renderer/renderTarget.h"
 
+#include <algorithm>
 #include <array>
 #include <cstdint>
 #include <memory>
@@ -72,16 +73,16 @@ class DrawTemplateTable {
 public:
 	static constexpr uint32_t Size = 1u << 14u;
 
-	DrawTemplateTable(): m_slots(Size) {}
+	DrawTemplateTable(): m_slots(Size), m_keys(Size, 0), m_gens(Size, 0) {}
 
-	[[nodiscard]] DrawTemplate* Find(uint64_t key) {
+	[[nodiscard]] DrawTemplate* Find(uint64_t key) const {
+		if (key == 0) return nullptr;
 		for (uint32_t i = Index(key), probes = 0; probes < MaxProbes; i = (i + 1) & (Size - 1), probes++) {
-			auto* slot = m_slots[i].get();
-			if (slot == nullptr || slot->key == 0) {
+			if (m_gens[i] != m_generation) {
 				return nullptr;
 			}
-			if (slot->key == key) {
-				return slot;
+			if (m_keys[i] == key) {
+				return m_slots[i].get();
 			}
 		}
 		return nullptr;
@@ -92,11 +93,13 @@ public:
 			Clear();
 		}
 		for (uint32_t i = Index(key), probes = 0; probes < MaxProbes; i = (i + 1) & (Size - 1), probes++) {
-			auto& slot = m_slots[i];
-			if (slot == nullptr || slot->key == 0) {
+			if (m_gens[i] != m_generation) {
+				auto& slot = m_slots[i];
 				if (slot == nullptr) {
 					slot = std::make_unique<DrawTemplate>();
 				}
+				m_keys[i]           = key;
+				m_gens[i]           = m_generation;
 				slot->key           = key;
 				slot->stage_count   = 0;
 				slot->pipeline      = nullptr;
@@ -105,8 +108,8 @@ public:
 				m_count++;
 				return *slot;
 			}
-			if (slot->key == key) {
-				return *slot;
+			if (m_keys[i] == key) {
+				return *m_slots[i];
 			}
 		}
 		Clear();
@@ -114,12 +117,11 @@ public:
 	}
 
 	void Clear() {
-		for (auto& slot: m_slots) {
-			if (slot != nullptr) {
-				slot->key = 0;
-			}
-		}
 		m_count = 0;
+		if (++m_generation == 0) {
+			std::fill(m_gens.begin(), m_gens.end(), 0);
+			m_generation = 1;
+		}
 	}
 
 private:
@@ -130,7 +132,10 @@ private:
 	}
 
 	std::vector<std::unique_ptr<DrawTemplate>> m_slots;
-	uint32_t                                   m_count = 0;
+	std::vector<uint64_t>                      m_keys;
+	std::vector<uint32_t>                      m_gens;
+	uint32_t                                   m_generation = 1;
+	uint32_t                                   m_count      = 0;
 };
 
 [[nodiscard]] uint64_t DrawResourceKey(std::span<const ShaderStageRuntime* const> stages);

@@ -16,7 +16,6 @@ MemoryTracker::MemoryTracker(PageManager& page_manager): m_page_manager(page_man
 #if defined(ANYPS5_KYTY_TRACKER_TRACE)
 	TrackerTrace::Call trace(TrackerTrace::Op::TrackerCreate, reinterpret_cast<uintptr_t>(this));
 #endif
-	m_regions = std::make_unique<std::atomic<RegionManager*>[]>(REGION_COUNT);
 }
 
 #if defined(ANYPS5_KYTY_TRACKER_TRACE)
@@ -85,7 +84,7 @@ RegionManager* MemoryTracker::GetOrCreateRegion(uint64_t index) {
 	auto  manager = std::make_unique<RegionManager>(m_page_manager, index * TRACKER_REGION_SIZE);
 	auto* ptr     = manager.get();
 	m_region_storage.push_back(std::move(manager));
-	m_regions[index].store(ptr, std::memory_order_release);
+	m_regions.Store(index, ptr, std::memory_order_release);
 	return ptr;
 }
 
