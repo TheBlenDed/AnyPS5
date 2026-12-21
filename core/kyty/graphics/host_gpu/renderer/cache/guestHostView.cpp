@@ -17,9 +17,18 @@
 #include <bit>
 #include <charconv>
 #include <chrono>
+#include <cstdio>
 #include <cstdlib>
+#include <string>
 #include <string_view>
 #include <thread>
+
+#ifdef _WIN32
+#ifndef NOMINMAX
+#define NOMINMAX
+#endif
+#include <windows.h>
+#endif
 
 #ifdef __linux__
 #include <fcntl.h>
@@ -67,6 +76,103 @@ uint64_t HeapBudgetCap() {
 	}
 	return mib << 20u;
 }
+
+struct ImportCost {
+	uint64_t calls = 0;
+	uint64_t sum_ns = 0;
+	uint64_t max_ns = 0;
+
+	void Add(uint64_t ns) {
+		++calls;
+		sum_ns += ns;
+		max_ns = std::max(max_ns, ns);
+	}
+};
+
+struct ImportBucket {
+	uint64_t requested_bytes = 0;
+	uint64_t imported_bytes = 0;
+	uint64_t successes = 0;
+	uint64_t budget_refusals = 0;
+	ImportCost piece, host, create, fits, budget, allocate, bind;
+
+	std::string Fields(std::string_view label) const {
+		// Tuples are calls,sum_ns,max_ns. Budget is part of fits, all stages are part of piece.
+		return fmt::format(
+		    " {0}_requested_bytes={1} {0}_imported_bytes={2} {0}_ok={3} {0}_budget_refused={4}"
+		    " {0}_piece={5},{6},{7} {0}_host={8},{9},{10} {0}_create={11},{12},{13}"
+		    " {0}_fits={14},{15},{16} {0}_budget={17},{18},{19} {0}_allocate={20},{21},{22} {0}_bind={23},{24},{25}",
+		    label, requested_bytes, imported_bytes, successes, budget_refusals,
+		    piece.calls, piece.sum_ns, piece.max_ns, host.calls, host.sum_ns, host.max_ns,
+		    create.calls, create.sum_ns, create.max_ns, fits.calls, fits.sum_ns, fits.max_ns,
+		    budget.calls, budget.sum_ns, budget.max_ns, allocate.calls, allocate.sum_ns, allocate.max_ns,
+		    bind.calls, bind.sum_ns, bind.max_ns);
+	}
+};
+
+struct ImportWindow {
+	uint64_t begin_ns = 0;
+	ImportBucket small_pieces, large_pieces;
+
+	static ImportWindow& Current() {
+		static thread_local ImportWindow window;
+		return window;
+	}
+
+	ImportBucket& For(uint64_t bytes) { return bytes <= (128u << 10u) ? small_pieces : large_pieces; }
+
+	void Report(uint64_t now) {
+		if (now - begin_ns < 3'000'000'000ull) return;
+#ifdef _WIN32
+		const auto tid = static_cast<unsigned long>(::GetCurrentThreadId());
+#else
+		const auto tid = 0ul;
+#endif
+		std::fprintf(stderr, "[kyty-host-import-time] monotonic_ns=%llu begin_ns=%llu tid=%lu%s%s\n",
+		             static_cast<unsigned long long>(now), static_cast<unsigned long long>(begin_ns), tid,
+		             small_pieces.Fields("small").c_str(), large_pieces.Fields("large").c_str());
+		*this = {};
+	}
+};
+
+struct ImportTimer {
+	static uint64_t Now() {
+		using namespace std::chrono;
+		return static_cast<uint64_t>(duration_cast<nanoseconds>(steady_clock::now().time_since_epoch()).count());
+	}
+
+	ImportTimer(bool enabled, uint64_t bytes): requested(bytes) {
+		if (!enabled) return;
+		start = Now();
+		auto& window = ImportWindow::Current();
+		if (!window.begin_ns) window.begin_ns = start;
+		bucket = &window.For(bytes);
+	}
+
+	~ImportTimer() {
+		if (!bucket) return;
+		const auto now = Now();
+		bucket->piece.Add(now - start);
+		bucket->requested_bytes += requested;
+		bucket->imported_bytes += imported;
+		bucket->successes += imported != 0;
+		ImportWindow::Current().Report(now);
+	}
+
+	template <typename Fn>
+	auto Measure(ImportCost ImportBucket::*field, Fn fn) const {
+		if (!bucket) return fn();
+		const auto begin = Now();
+		const auto result = fn();
+		(bucket->*field).Add(Now() - begin);
+		return result;
+	}
+
+	ImportBucket* bucket = nullptr;
+	uint64_t start = 0;
+	uint64_t requested;
+	uint64_t imported = 0;
+};
 
 bool WindowsViewImports() noexcept {
 #ifdef _WIN32
@@ -408,6 +514,7 @@ void GuestHostView::Destroy(Imported& import) {
 }
 
 bool GuestHostView::ImportPiece(uint8_t* host, uint64_t guest, uint64_t bytes, Backing backing, Imported& import, ImportAudit* audit) {
+	ImportTimer timing(audit != nullptr, bytes);
 	const auto pointer = reinterpret_cast<uintptr_t>(host);
 	auto       first   = pointer;
 	auto       last    = pointer + bytes;
@@ -423,6 +530,7 @@ bool GuestHostView::ImportPiece(uint8_t* host, uint64_t guest, uint64_t bytes, B
 	host += first - pointer;
 	guest += first - pointer;
 	bytes = last - first;
+	if (timing.bucket) timing.bucket = &ImportWindow::Current().For(bytes);
 	if (backing.owner != 0) backing.offset += first - pointer;
 #if defined(_WIN32) && !defined(ANYPS5_KYTY_DLL)
 	if (backing.owner != 0 && !AcquireWindowsSparseDirectBackingAlias_nid_no_patch(host, bytes, backing.offset, backing.owner,
@@ -455,7 +563,9 @@ bool GuestHostView::ImportPiece(uint8_t* host, uint64_t guest, uint64_t bytes, B
 			return false;
 		}
 		vk::MemoryHostPointerPropertiesEXT properties {};
-		if (device.getMemoryHostPointerPropertiesEXT(ImportHandle, memory_host, &properties) != vk::Result::eSuccess) {
+		if (timing.Measure(&ImportBucket::host, [&] {
+			    return device.getMemoryHostPointerPropertiesEXT(ImportHandle, memory_host, &properties);
+		    }) != vk::Result::eSuccess) {
 			Destroy(import);
 			Refuse(guest, bytes, "the driver gives no memory type for its host pages");
 			return false;
@@ -464,7 +574,8 @@ bool GuestHostView::ImportPiece(uint8_t* host, uint64_t guest, uint64_t bytes, B
 	}
 	const vk::ExternalMemoryBufferCreateInfo external {.handleTypes = handle};
 	const vk::BufferCreateInfo               info {.pNext = &external, .size = bytes, .usage = ImportUsage};
-	if (device.createBuffer(&info, nullptr, &import.buffer) != vk::Result::eSuccess) {
+	if (timing.Measure(&ImportBucket::create, [&] { return device.createBuffer(&info, nullptr, &import.buffer); }) !=
+	    vk::Result::eSuccess) {
 		Destroy(import);
 		Refuse(guest, bytes, "the driver refused the buffer");
 		return false;
@@ -479,14 +590,17 @@ bool GuestHostView::ImportPiece(uint8_t* host, uint64_t guest, uint64_t bytes, B
 		                          : "the buffer does not fit the size of its host pages");
 		return false;
 	}
-	if (!FitsHeap(type, bytes)) {
+	if (!timing.Measure(&ImportBucket::fits, [&] { return FitsHeap(type, bytes); })) {
+		if (timing.bucket) ++timing.bucket->budget_refusals;
 		Destroy(import);
 		Refuse(guest, bytes, "it would pass the budget of its memory heap");
 		return false;
 	}
 	const vk::MemoryAllocateFlagsInfo flags {.pNext = import_info, .flags = vk::MemoryAllocateFlagBits::eDeviceAddress};
 	const vk::MemoryAllocateInfo allocate {.pNext = &flags, .allocationSize = bytes, .memoryTypeIndex = type};
-	const auto allocated = device.allocateMemory(&allocate, nullptr, &import.memory);
+	const auto allocated = timing.Measure(&ImportBucket::allocate, [&] {
+		return device.allocateMemory(&allocate, nullptr, &import.memory);
+	});
 	if (allocated == vk::Result::eSuccess) {
 #ifdef __linux__
 		if (handle == DmaBufHandle) dma_buf.fd = -1;
@@ -503,7 +617,9 @@ bool GuestHostView::ImportPiece(uint8_t* host, uint64_t guest, uint64_t bytes, B
 			ReportImportAudit();
 		}
 	}
-	if (allocated != vk::Result::eSuccess || device.bindBufferMemory(import.buffer, import.memory, 0) != vk::Result::eSuccess) {
+	if (allocated != vk::Result::eSuccess ||
+	    timing.Measure(&ImportBucket::bind, [&] { return device.bindBufferMemory(import.buffer, import.memory, 0); }) !=
+	        vk::Result::eSuccess) {
 		Destroy(import);
 		Refuse(guest, bytes, "the driver refused to import its host pages");
 		return false;
@@ -513,6 +629,7 @@ bool GuestHostView::ImportPiece(uint8_t* host, uint64_t guest, uint64_t bytes, B
 	import.guest   = guest;
 	import.host    = host;
 	import.backing = backing;
+	timing.imported = bytes;
 	return true;
 }
 
@@ -521,7 +638,9 @@ bool GuestHostView::FitsHeap(uint32_t type, uint64_t bytes) {
 	const auto                                  heap = m_graphics.physical_device_memory_properties.memoryTypes[type].heapIndex;
 	vk::PhysicalDeviceMemoryBudgetPropertiesEXT budgets {};
 	vk::PhysicalDeviceMemoryProperties2         memory {.pNext = &budgets};
+	const auto query_start = HostImportAuditEnabled() ? ImportTimer::Now() : 0;
 	m_graphics.physical_device.getMemoryProperties2(&memory);
+	if (query_start) ImportWindow::Current().For(bytes).budget.Add(ImportTimer::Now() - query_start);
 	const uint64_t reported = budgets.heapBudget[heap] != 0 ? budgets.heapBudget[heap] : UINT64_MAX;
 	const uint64_t budget   = std::min(reported, m_heap_budget_cap);
 	if (budget == UINT64_MAX) return true;

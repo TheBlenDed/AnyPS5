@@ -699,8 +699,147 @@ int _readArchived(const AprFile& file, const Apr::ReadFileCommand& command) {
     return 0;
 }
 
+#ifdef _WIN32
+// APR profile for Windows. Slot lifetimes overlap within read batches.
+bool _aprProfileEnabled() noexcept {
+    static const bool enabled = [] {
+        const char* value = std::getenv("APS5_APR_PROFILE");
+        return value && std::strcmp(value, "1") == 0;
+    }();
+    return enabled;
+}
+
+template<bool Enabled> struct AprProfileBatch {};
+template<> struct AprProfileBatch<true> {
+    using Count = unsigned long long;
+    static Count now() noexcept {
+        using namespace std::chrono;
+        return static_cast<Count>(duration_cast<nanoseconds>(steady_clock::now().time_since_epoch()).count());
+    }
+
+    struct Group { Count calls = 0, ns = 0; };
+    struct Stats {
+        Count since, batches = 0, batchNs = 0, longestNs = 0, commands = 0, requested = 0;
+        Count direct = 0, staged = 0, archiveRequested = 0, acquireNs = 0, releaseNs = 0, heldNs = 0;
+        Count calls = 0, readNs = 0, pending = 0, peakPending = 0, pendingNs = 0;
+        Count waits = 0, waitNs = 0, reapNs = 0;
+        Group map{}, remap{}, unmap{}, prt{}, protect{};
+    };
+    static Stats& current(Count start) noexcept {
+        static thread_local Stats totals{start};
+        return totals;
+    }
+
+    const Count start = now();
+    Stats& s = current(start);
+    Count mark = 0;
+    std::array<Count, MaxConcurrentReads> acquired{};
+    std::array<Count, MaxConcurrentReads> submitted{};
+
+    void begin() noexcept { mark = now(); }
+    void command(Count bytes) noexcept { ++s.commands; s.requested += bytes; }
+    void acquiredSlot(std::size_t index) noexcept {
+        acquired[index] = now();
+        s.acquireNs += acquired[index] - mark;
+    }
+    void releasing(std::size_t index) noexcept {
+        mark = now();
+        s.heldNs += mark - acquired[index];
+    }
+    void released() noexcept { s.releaseNs += now() - mark; }
+    void issued(std::size_t index, DWORD error) noexcept {
+        const Count end = now();
+        ++s.calls;
+        s.readNs += end - mark;
+        if (error == ERROR_IO_PENDING) {
+            ++s.pending;
+            submitted[index] = end;
+        }
+    }
+    void transferred(bool direct, DWORD bytes) noexcept { (direct ? s.direct : s.staged) += bytes; }
+    void waited(DWORD count) noexcept {
+        ++s.waits;
+        s.waitNs += now() - mark;
+        if (count > s.peakPending) s.peakPending = count;
+    }
+    void reaped(std::size_t index, DWORD error) noexcept {
+        const Count end = now();
+        s.reapNs += end - mark;
+        if (error != ERROR_IO_INCOMPLETE && submitted[index] != 0) {
+            s.pendingNs += end - submitted[index];
+            submitted[index] = 0;
+        }
+    }
+
+    ~AprProfileBatch() noexcept {
+        const Count end = now();
+        ++s.batches;
+        s.batchNs += end - start;
+        if (end - start > s.longestNs) s.longestNs = end - start;
+        report(s, end);
+    }
+
+    static void report(Stats& s, Count end) noexcept {
+        if (end - s.since < 3'000'000'000ULL) return;
+        std::fprintf(stderr, "[apr-profile] monotonic_ns=%llu tid=%lu interval_ns=%llu"
+            " batches=%llu batch_ns=%llu max_batch_ns=%llu commands=%llu requested_bytes=%llu"
+            " direct_bytes=%llu staged_bytes=%llu archive_requested_bytes=%llu"
+            " acquire_ns=%llu release_ns=%llu held_slot_ns=%llu"
+            " readfile_calls=%llu readfile_ns=%llu pending=%llu peak_pending=%llu pending_slot_ns=%llu"
+            " waits=%llu wait_ns=%llu reap_ns=%llu"
+            " amm_map_calls=%llu amm_map_ns=%llu amm_remap_calls=%llu amm_remap_ns=%llu"
+            " amm_unmap_calls=%llu amm_unmap_ns=%llu amm_prt_calls=%llu amm_prt_ns=%llu"
+            " amm_protect_calls=%llu amm_protect_ns=%llu\n",
+            end, static_cast<unsigned long>(GetCurrentThreadId()), end - s.since,
+            s.batches, s.batchNs, s.longestNs, s.commands, s.requested, s.direct, s.staged, s.archiveRequested,
+            s.acquireNs, s.releaseNs, s.heldNs, s.calls, s.readNs, s.pending, s.peakPending, s.pendingNs,
+            s.waits, s.waitNs, s.reapNs,
+            s.map.calls, s.map.ns, s.remap.calls, s.remap.ns, s.unmap.calls, s.unmap.ns,
+            s.prt.calls, s.prt.ns, s.protect.calls, s.protect.ns);
+        s = Stats{end};
+    }
+};
+
+#endif
+
+// Start only after the preceding read flush. AMM and read batches share one reporting window.
+struct AprAmmTimer {
+    enum class Kind { Map, Remap, Unmap, Prt, Protect };
+#ifdef _WIN32
+    using Profile = AprProfileBatch<true>;
+    const Kind kind;
+    const Profile::Count start;
+    explicit AprAmmTimer(Kind group) noexcept : kind(group), start(_aprProfileEnabled() ? Profile::now() : 0) {}
+    ~AprAmmTimer() noexcept {
+        if (start == 0) return;
+        const auto end = Profile::now();
+        auto& stats = Profile::current(start);
+        auto record = [&](Profile::Group& group) {
+            ++group.calls;
+            group.ns += end - start;
+        };
+        switch (kind) {
+        case Kind::Map: record(stats.map); break;
+        case Kind::Remap: record(stats.remap); break;
+        case Kind::Unmap: record(stats.unmap); break;
+        case Kind::Prt: record(stats.prt); break;
+        case Kind::Protect: record(stats.protect); break;
+        }
+        Profile::report(stats, end);
+    }
+#else
+    explicit AprAmmTimer(Kind) noexcept {}
+#endif
+};
+
+#ifdef _WIN32
+template<bool Profile>
+#endif
 void _executeReads(const std::vector<Apr::ReadFileCommand>& commands, int& status) {
     if (commands.empty()) return;
+#ifdef _WIN32
+    [[maybe_unused]] AprProfileBatch<Profile> batch;
+#endif
     std::vector<std::shared_ptr<AprFile>> files;
     files.reserve(commands.size());
     std::vector<std::pair<std::uint32_t, std::shared_ptr<AprFile>>> uniqueRegular;
@@ -779,7 +918,9 @@ void _executeReads(const std::vector<Apr::ReadFileCommand>& commands, int& statu
 
     const auto finishSlot = [&](WindowsReadSlot& slot, int err) {
         if (err != 0) recordError(slot.orderIndex, err);
+        if constexpr (Profile) batch.releasing(static_cast<std::size_t>(&slot - slots.data()));
         slot.hostWrite.reset();
+        if constexpr (Profile) batch.released();
         slot.active = false;
         slot.pending = false;
     };
@@ -790,6 +931,7 @@ void _executeReads(const std::vector<Apr::ReadFileCommand>& commands, int& statu
                 std::memcpy(reinterpret_cast<char*>(slot.command.destination) + slot.read, slot.staging.data(), transferred);
             }
             slot.read += transferred;
+            if constexpr (Profile) batch.transferred(slot.direct, transferred);
             if (transferred < slot.chunkRequested) {
                 finishSlot(slot, _finishShortWindowsRead(slot));
                 return false;
@@ -844,8 +986,10 @@ void _executeReads(const std::vector<Apr::ReadFileCommand>& commands, int& statu
                 if (!handleChunkOutcome(slot, FALSE, 0, _injectedDirectReadError())) return;
                 continue;
             }
+            if constexpr (Profile) batch.begin();
             BOOL ok = ReadFile(slot.fileHandle, readBuffer, toRead, &transferred, &slot.overlapped);
             DWORD err = ok ? ERROR_SUCCESS : GetLastError();
+            if constexpr (Profile) batch.issued(slotIndex, err);
             if (ok && !GetOverlappedResult(slot.fileHandle, &slot.overlapped, &transferred, FALSE)) {
                 ok = FALSE;
                 err = GetLastError();
@@ -857,8 +1001,10 @@ void _executeReads(const std::vector<Apr::ReadFileCommand>& commands, int& statu
     const auto reapSlot = [&](std::size_t slotIndex, BOOL wait) {
         auto& slot = slots[slotIndex];
         DWORD transferred = 0;
+        if constexpr (Profile) batch.begin();
         const BOOL ok = GetOverlappedResult(slot.fileHandle, &slot.overlapped, &transferred, wait);
         const DWORD err = ok ? ERROR_SUCCESS : GetLastError();
+        if constexpr (Profile) batch.reaped(slotIndex, err);
         if (!ok && !wait && err == ERROR_IO_INCOMPLETE) return;
         slot.pending = false;
         if (handleChunkOutcome(slot, ok, transferred, err)) driveSlot(slotIndex);
@@ -875,6 +1021,7 @@ void _executeReads(const std::vector<Apr::ReadFileCommand>& commands, int& statu
 
     const auto startCommand = [&](std::size_t slotIndex, std::size_t cmdIndex) {
         const auto& cmd = commands[cmdIndex];
+        if constexpr (Profile) batch.command(cmd.size);
         const auto& filePtr = files[cmdIndex];
         if (!filePtr) {
             recordError(cmdIndex, _failedRead(cmd.fileId, SCE_KERNEL_ERROR_ENOENT, "unknown file id"));
@@ -882,6 +1029,7 @@ void _executeReads(const std::vector<Apr::ReadFileCommand>& commands, int& statu
         }
         _traceRead(*filePtr, cmd);
         if (filePtr->archived) {
+            if constexpr (Profile) batch.s.archiveRequested += cmd.size;
             recordError(cmdIndex, _readArchived(*filePtr, cmd));
             return;
         }
@@ -894,19 +1042,27 @@ void _executeReads(const std::vector<Apr::ReadFileCommand>& commands, int& statu
             return;
         }
         auto& slot = slots[slotIndex];
+        if constexpr (Profile) batch.begin();
         slot.hostWrite.emplace(reinterpret_cast<void*>(cmd.destination), cmd.size);
+        if constexpr (Profile) batch.acquiredSlot(slotIndex);
         if (!slot.hostWrite->Open()) {
+            if constexpr (Profile) batch.releasing(slotIndex);
             slot.hostWrite.reset();
+            if constexpr (Profile) batch.released();
             recordError(cmdIndex, _failedRead(cmd.fileId, SCE_KERNEL_ERROR_EFAULT, "the destination is not writable guest memory"));
             return;
         }
         if (cmd.offset > static_cast<std::uint64_t>((std::numeric_limits<std::int64_t>::max)())) {
+            if constexpr (Profile) batch.releasing(slotIndex);
             slot.hostWrite.reset();
+            if constexpr (Profile) batch.released();
             recordError(cmdIndex, _failedRead(cmd.fileId, SCE_KERNEL_ERROR_EIO, "the host read failed"));
             return;
         }
         if (cmd.size == 0) {
+            if constexpr (Profile) batch.releasing(slotIndex);
             slot.hostWrite.reset();
+            if constexpr (Profile) batch.released();
             return;
         }
         slot.active = true;
@@ -950,7 +1106,9 @@ void _executeReads(const std::vector<Apr::ReadFileCommand>& commands, int& statu
             continue;
         }
 
+        if constexpr (Profile) batch.begin();
         const DWORD waited = WaitForMultipleObjects(waitCount, waitHandles.data(), FALSE, INFINITE);
+        if constexpr (Profile) batch.waited(waitCount);
         if (waited < WAIT_OBJECT_0 || waited >= WAIT_OBJECT_0 + waitCount) {
             throw std::runtime_error("APR: WaitForMultipleObjects failed");
         }
@@ -1029,6 +1187,14 @@ void _executeReads(const std::vector<Apr::ReadFileCommand>& commands, int& statu
 
     if (status == 0 && firstError != 0) status = firstError;
 }
+
+#ifdef _WIN32
+// APR dispatch is outside the per-command loop. The disabled instantiation has no timers or TLS.
+void _executeReads(const std::vector<Apr::ReadFileCommand>& commands, int& status) {
+    if (_aprProfileEnabled()) _executeReads<true>(commands, status);
+    else _executeReads<false>(commands, status);
+}
+#endif
 
 std::string _addressText(std::uint64_t address) {
     char text[24];
@@ -1509,39 +1675,63 @@ std::optional<Deferred> _execute(const Apr::CommandBufferObject& buffer, int& st
             break;
         case Apr::Opcode::AmmMap:
         case Apr::Opcode::AmmMapDirect:
+        {
             _flushReads(pendingReads, status);
+            [[maybe_unused]] const AprAmmTimer timer{AprAmmTimer::Kind::Map};
             _ammMap(_read<Apr::AmmMapCommand>(buffer, cursor), header.opcode == Apr::Opcode::AmmMapDirect);
             break;
+        }
         case Apr::Opcode::AmmUnmap:
+        {
             _flushReads(pendingReads, status);
+            [[maybe_unused]] const AprAmmTimer timer{AprAmmTimer::Kind::Unmap};
             _ammUnmap(_read<Apr::AmmUnmapCommand>(buffer, cursor));
             break;
+        }
         case Apr::Opcode::AmmRemap:
         case Apr::Opcode::AmmMultiMap:
+        {
             _flushReads(pendingReads, status);
+            [[maybe_unused]] const AprAmmTimer timer{AprAmmTimer::Kind::Remap};
             _ammRemap(_read<Apr::AmmRemapCommand>(buffer, cursor), header.opcode == Apr::Opcode::AmmMultiMap, false);
             break;
+        }
         case Apr::Opcode::AmmRemapIntoPrt:
+        {
             _flushReads(pendingReads, status);
+            [[maybe_unused]] const AprAmmTimer timer{AprAmmTimer::Kind::Remap};
             _ammRemap(_read<Apr::AmmRemapCommand>(buffer, cursor), false, true);
             break;
+        }
         case Apr::Opcode::AmmMapAsPrt:
+        {
             _flushReads(pendingReads, status);
+            [[maybe_unused]] const AprAmmTimer timer{AprAmmTimer::Kind::Prt};
             _ammMapAsPrt(_read<Apr::AmmUnmapCommand>(buffer, cursor));
             break;
+        }
         case Apr::Opcode::AmmUnmapToPrt:
+        {
             _flushReads(pendingReads, status);
+            [[maybe_unused]] const AprAmmTimer timer{AprAmmTimer::Kind::Prt};
             _ammUnmapToPrt(_read<Apr::AmmUnmapCommand>(buffer, cursor));
             break;
+        }
         case Apr::Opcode::AmmAllocatePaForPrt:
+        {
             _flushReads(pendingReads, status);
+            [[maybe_unused]] const AprAmmTimer timer{AprAmmTimer::Kind::Prt};
             _ammAllocatePrt(_read<Apr::AmmProtectCommand>(buffer, cursor));
             break;
+        }
         case Apr::Opcode::AmmModifyProtect:
         case Apr::Opcode::AmmModifyMtypeProtect:
+        {
             _flushReads(pendingReads, status);
+            [[maybe_unused]] const AprAmmTimer timer{AprAmmTimer::Kind::Protect};
             _ammProtect(_read<Apr::AmmProtectCommand>(buffer, cursor), header.opcode == Apr::Opcode::AmmModifyMtypeProtect);
             break;
+        }
         case Apr::Opcode::MapEnd:
             _flushReads(pendingReads, status);
             break;
