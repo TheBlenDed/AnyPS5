@@ -457,6 +457,16 @@ if(NOT ANYPS5_KYTY_DLL)
 endif()
 
 if(NOT ANYPS5_KYTY_DLL)
+    target_sources(libSceAgcDriver PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/CompleteShaderDataUpload.cpp)
+    add_test_executable(kyty_shim_complete_shader_data_upload_tests ${CMAKE_CURRENT_SOURCE_DIR}/CompleteShaderDataUploadMain.cpp)
+    configure_host_test_executable(kyty_shim_complete_shader_data_upload_tests)
+    target_link_libraries(kyty_shim_complete_shader_data_upload_tests PRIVATE libSceAgcDriver libkernel libc)
+    add_test(NAME kyty_shim_complete_shader_data_upload COMMAND kyty_shim_complete_shader_data_upload_tests)
+    set_tests_properties(kyty_shim_complete_shader_data_upload PROPERTIES TIMEOUT 30
+            PASS_REGULAR_EXPRESSION "kyty_shim_complete_shader_data_upload: ok" FAIL_REGULAR_EXPRESSION "FAILED")
+endif()
+
+if(NOT ANYPS5_KYTY_DLL)
     target_sources(libSceAgcDriver PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/TableResolutionCache.cpp)
     add_test_executable(kyty_shim_table_resolution_cache_tests ${CMAKE_CURRENT_SOURCE_DIR}/TableResolutionCacheMain.cpp)
     configure_host_test_executable(kyty_shim_table_resolution_cache_tests)

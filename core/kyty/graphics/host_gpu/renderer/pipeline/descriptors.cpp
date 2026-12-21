@@ -5043,9 +5043,6 @@ void RenderExecutor::CompleteShaderData(PreparedBindings& prepared, std::span<co
 	EXIT_IF(layout.clip_plane_dwords > clip_planes.size() || layout.draw_word_count > draw_words.size());
 	std::copy_n(clip_planes.begin(), layout.clip_plane_dwords, prepared.shader_data.begin() + layout.ClipPlaneDword());
 	std::copy_n(draw_words.begin(), layout.draw_word_count, prepared.shader_data.begin() + layout.DrawWordDword());
-	if (layout.descriptor_counts[static_cast<size_t>(BindingKind::ShaderData)] != 0) {
-		prepared.shader_data_buffer = NativeUpload(m_context, prepared.shader_data);
-	}
 }
 
 void RenderExecutor::RebindImages(PreparedBindings& prepared) {

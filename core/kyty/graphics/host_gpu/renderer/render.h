@@ -360,8 +360,8 @@ public:
 
 	void PrepareBindings(const ShaderStageRuntime& runtime, PreparedBindings& prepared);
 	void PrepareBindings(const ShaderStageRuntime&&, PreparedBindings&) = delete;
-	void CompleteShaderData(PreparedBindings& prepared, std::span<const uint32_t> clip_planes,
-	                        std::span<const uint32_t> draw_words);
+	static void CompleteShaderData(PreparedBindings& prepared, std::span<const uint32_t> clip_planes,
+	                               std::span<const uint32_t> draw_words);
 	PreparedBindings& ComputeBindings(const ShaderStageRuntime& runtime);
 	PreparedBindings& GraphicsStageBindings(const ShaderStageRuntime& runtime);
 	void FindBuffers(std::span<PreparedBindings* const> stages);
