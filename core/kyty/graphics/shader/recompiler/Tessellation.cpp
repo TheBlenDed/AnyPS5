@@ -1,4 +1,5 @@
 #include "graphics/shader/recompiler/Tessellation.h"
+#include "graphics/shader/recompiler/QuadHelperProof.h"
 
 #include "common/assert.h"
 #include "common/logging/log.h"
@@ -815,7 +816,10 @@ void LowerMergedHullQuadMasks(IR::Program& program) {
 	for (const auto* wqm: order) {
 		const auto& found = masks.at(wqm);
 		const auto predicate = QuadMaskPredicate(*wqm, program.wave_size, branch_inputs);
-		if (predicate.IsEmpty()) continue;
+		if (predicate.IsEmpty()) {
+			LOGF("merged hull whole-quad predicate shape not recognized\n");
+			continue;
+		}
 		const auto own_uses = [&](const Inst* part) {
 			if (branch_inputs.contains(part)) return false;
 			return std::ranges::all_of(part->Uses(), [&](const Use& use) {
@@ -823,8 +827,12 @@ void LowerMergedHullQuadMasks(IR::Program& program) {
 				       std::ranges::find(found.reads, use.user) != found.reads.end();
 			});
 		};
-		if (!std::ranges::all_of(found.parts, own_uses) ||
-		    !QuadHelpersUnobserved(*wqm, predicate, found.reads, branch_inputs)) continue;
+		if (!std::ranges::all_of(found.parts, own_uses)) {
+			LOGF("merged hull whole-quad mask has another use\n");
+			continue;
+		}
+		if (!QuadHelpersUnobserved(*wqm, predicate, found.reads, branch_inputs) &&
+		    !ProveHullQuadHelpersUnobserved(program, *wqm, found.reads, predicate)) continue;
 		for (auto* read: found.reads) replacements.emplace_back(read, predicate);
 	}
 	if (replacements.empty()) return;
