@@ -177,7 +177,35 @@ KYTY_IO_FIELDS(MemoryInfo, a, b, c, d, e, f, g, h, i, j, k, l, m, n, o, p, q, r,
 KYTY_IO_FIELDS(BufferWriteSpan, a, b)
 KYTY_IO_FIELDS(BufferReachAffine, a, b, c, d, e)
 KYTY_IO_FIELDS(BufferReachTerm, a, b, c, d)
-KYTY_IO_FIELDS(BufferResource, a, b, c, d, e, f, g, h, i, j, k, l, m, n, o, p, q, r, s, t, u, v, w)
+// Indirect mapping binary searches use at most bit_width(uint32_t) iterations.
+// A clear extension bit retains the existing binary bytes for ungrouped resources.
+template <class Stream, class Iterations, class Offset>
+void IoIndirectBufferGroup(Stream& io, Iterations& iterations, Offset& offset) {
+	constexpr uint32_t extended = 1u << 31u;
+	uint32_t encoded = iterations;
+	if constexpr (Reading<Stream>) {
+		IoAll(io, encoded);
+		iterations = encoded & ~extended;
+		io.ok = io.ok && iterations <= std::numeric_limits<uint32_t>::digits;
+		offset = UINT32_MAX;
+		if ((encoded & extended) != 0) {
+			IoAll(io, offset);
+			io.ok = io.ok && offset != UINT32_MAX;
+		}
+	} else {
+		if (offset != UINT32_MAX) encoded |= extended;
+		IoAll(io, encoded);
+		if (offset != UINT32_MAX) IoAll(io, offset);
+	}
+}
+
+template <class Stream, Is<BufferResource> Object>
+void Io(Stream& io, Object& object) {
+	auto& [a, b, c, d, e, f, g, h, i, j, k, l, m, n, o, p, q, iterations, s, t, u, v, w, group] = object;
+	IoAll(io, a, b, c, d, e, f, g, h, i, j, k, l, m, n, o, p, q);
+	IoIndirectBufferGroup(io, iterations, group);
+	IoAll(io, s, t, u, v, w);
+}
 template <class Stream, class... Fields>
 void IoExtendedResources(Stream& io, Fields&... fields) {
 	if constexpr (requires { io.shader_info_has_extended_resources; }) {
@@ -268,7 +296,12 @@ KYTY_IO_FIELDS(SrtRead, a, b)
 KYTY_IO_FIELDS(ResourceBlock, a, b, c, d, e)
 KYTY_IO_FIELDS(UniformFill, a, b, c, d, e, f, g, h)
 KYTY_IO_FIELDS(UniformFillPlan, a, b, c, d)
-KYTY_IO_FIELDS(ResourceSpecialization::Buffer, a, b, c, d, e, f, g, h)
+template <class Stream, Is<ResourceSpecialization::Buffer> Object>
+void Io(Stream& io, Object& object) {
+	auto& [a, b, c, d, e, f, g, iterations, group] = object;
+	IoAll(io, a, b, c, d, e, f, g);
+	IoIndirectBufferGroup(io, iterations, group);
+}
 KYTY_IO_FIELDS(ResourceSpecialization::Image, a, b, c, d, e, f, g, h, i, j, k, l, m, n, o, p, q)
 KYTY_IO_FIELDS(ResourceSpecialization::Sampler, a, b, c)
 KYTY_IO_FIELDS(ResourceSpecialization, a, b, c)

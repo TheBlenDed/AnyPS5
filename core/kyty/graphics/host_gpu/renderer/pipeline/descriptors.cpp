@@ -407,6 +407,10 @@ static std::optional<GuestRange> BufferReachRange(const ShaderRecompiler::IR::Co
 	if (resource.reach.empty() || source.address == 0 || source.size < BufferReachMinimum || index >= snapshot.buffers.size()) {
 		return {};
 	}
+	if (resource.indirect_root < program.info.buffers.size() &&
+	    program.info.buffers[resource.indirect_root].indirect_group_offset != UINT32_MAX) {
+		return {};
+	}
 	const auto descriptor = DecodeNativeDescriptor<ShaderBufferResource>(snapshot.buffers[index]);
 	const auto packed     = resource.packed_stride;
 	if ((packed & IR::RuntimeBufferAddressing) != 0u &&

@@ -369,6 +369,7 @@ struct EmitterState {
 	std::map<std::array<uint32_t, 4>, uint32_t>      live_format_binding_values;
 	std::map<ImageHeapHelperKey, uint32_t>           image_heap_helpers;
 	std::map<std::array<uint32_t, 5>, uint32_t>        indirect_buffer_load_functions;
+	std::map<uint32_t, uint32_t>                      formatted_read_class_tables;
 	uint32_t                                         bvh_intersect_function  = 0;
 	uint32_t                                         bvh_triangle_function   = 0;
 	int32_t                                          bvh_guest_lanes         = -1;
@@ -776,6 +777,7 @@ bool IsRecordTableSource(const EmitterState& state, uint32_t source);
 bool IsImageTableArraySource(const EmitterState& state, uint32_t source);
 bool IsDirectHeapImage(const EmitterState& state, const IR::ImageResource& image);
 uint32_t EmitImageTableHeapKey(EmitterState& state, uint32_t source, uint32_t key);
+uint32_t LoadFlattenedSrt(EmitterState& state, uint32_t index);
 uint32_t EmitImageHeapEntry(EmitterState& state, uint32_t key, uint32_t mapping_offset);
 MemoryResourceAccess PrepareMemoryResourceAccess(EmitterState& state, const IR::MemoryInfo& mem,
                                                  uint32_t array_index = 0u);

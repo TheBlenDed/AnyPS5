@@ -48,7 +48,7 @@ uint32_t LoadUniformBufferWord(EmitterState& state, uint32_t uniform_index, uint
 	return value;
 }
 
-static uint32_t LoadFlattenedSrt(EmitterState& state, uint32_t index) {
+uint32_t LoadFlattenedSrt(EmitterState& state, uint32_t index) {
 	const auto pointer = state.builder.AllocateId();
 	state.builder.AddFunction(spv::OpAccessChain, state.flattened_srt_pointer, pointer,
 	                          state.flattened_srt_variable, ConstantU32(state, 0), index);

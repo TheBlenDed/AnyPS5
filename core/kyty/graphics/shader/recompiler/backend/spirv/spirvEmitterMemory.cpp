@@ -694,6 +694,90 @@ uint32_t LoadWordInBounds(ValueEmitContext& ctx, const MemoryResourceAccess& res
 uint32_t LoadSubwordInBounds(ValueEmitContext& ctx, const MemoryResourceAccess& resource,
                              uint32_t address, uint32_t index, uint32_t bits);
 
+struct FormattedReadGroups {
+	std::vector<uint32_t> classes;
+	std::vector<uint32_t> representatives;
+	uint32_t first_slot = 0;
+};
+
+FormattedReadGroups GroupFormattedReads(const EmitterState& state, const IR::MemoryInfo& mem) {
+	const auto& buffers = state.program.info.buffers;
+	const auto& root = buffers[mem.resource];
+	const auto& resources = root.indirect_resources;
+	static const bool enabled = [] {
+		const auto* value = std::getenv("KYTY_GROUP_INDIRECT_BUFFER_LOADS");
+		return value != nullptr && value[0] == '1' && value[1] == '\0';
+	}();
+	// Canonicalized roots always require their run-time map, including after a cache reload.
+	if (!enabled && root.indirect_group_offset == UINT32_MAX) return {};
+	if (state.program.table_mode || state.program.stage != ShaderType::Compute || !mem.formatted || mem.typed ||
+	    !root.read || !root.formatted || root.written || root.atomic || root.indirect_write_table ||
+	    root.packed_stride != 0u || resources.size() < 3u || resources.front() != mem.resource) return {};
+	if (root.source >= state.program.descriptor_sources.size() ||
+	    !state.program.descriptor_sources[root.source].indirect_descriptor) return {};
+
+	if (std::ranges::any_of(resources, [&](uint32_t index) { return index >= buffers.size(); })) return {};
+	FormattedReadGroups groups;
+	groups.first_slot = buffers[resources[1]].descriptor_index;
+	if (groups.first_slot == UINT32_MAX) return {};
+	groups.classes.resize(resources.size());
+	for (uint32_t ordinal = 1; ordinal < resources.size(); ++ordinal) {
+		const auto& buffer = buffers[resources[ordinal]];
+		if (!buffer.read || !buffer.formatted || buffer.written || buffer.atomic || buffer.scalar ||
+		    buffer.indirect_root != mem.resource || buffer.source != root.source || buffer.packed_stride == 0u ||
+		    IR::HasRuntimeStride(buffer.packed_stride) ||
+		    (buffer.packed_stride & (IR::RuntimeBufferAddressing | IR::RuntimeBufferFormat)) != 0u ||
+		    (buffer.packed_stride & IR::StructuredBufferBounds) == 0u ||
+		    Format::GetFormatInfo(buffer.descriptor_format).type == Format::ComponentType::Unknown ||
+		    buffer.descriptor_index == UINT32_MAX ||
+		    buffer.descriptor_index != uint64_t{groups.first_slot} + ordinal - 1u) return {};
+		const auto match = std::find_if(groups.representatives.begin(), groups.representatives.end(),
+		    [&](uint32_t representative) {
+			    const auto& other = buffers[representative];
+			    return buffer.packed_stride == other.packed_stride &&
+			           buffer.descriptor_format == other.descriptor_format &&
+			           buffer.descriptor_swizzle == other.descriptor_swizzle;
+		    });
+		groups.classes[ordinal] = static_cast<uint32_t>(match - groups.representatives.begin());
+		if (match == groups.representatives.end()) groups.representatives.push_back(resources[ordinal]);
+	}
+	if (groups.representatives.size() == resources.size() - 1u) return {};
+	if (root.indirect_group_offset != UINT32_MAX) {
+		if (state.program.stage != ShaderType::Compute ||
+		    uint64_t{root.indirect_group_offset} + resources.size() > UINT32_MAX) return {};
+		const auto shape = [&](uint32_t item) {
+			const auto& buffer = buffers[item];
+			return std::tuple{buffer.packed_stride, buffer.descriptor_format, buffer.descriptor_swizzle};
+		};
+		std::ranges::sort(groups.representatives, {}, shape);
+	}
+	return groups;
+}
+
+uint32_t LoadFormattedReadClass(EmitterState& state, uint32_t root, const FormattedReadGroups& groups,
+                               uint32_t selected) {
+	const auto offset = state.program.info.buffers[root].indirect_group_offset;
+	if (offset != UINT32_MAX) {
+		EXIT_IF(state.flattened_srt_variable == 0 || state.program.bindings.flattened_srt_uniform);
+		return LoadFlattenedSrt(state, EmitAddU32(state, ConstantU32(state, offset), selected));
+	}
+	const auto u32 = TypeU32(state);
+	const auto [table, inserted] = state.formatted_read_class_tables.try_emplace(root, 0u);
+	if (inserted) {
+		std::vector<uint32_t> entries;
+		entries.reserve(groups.classes.size());
+		for (const auto group: groups.classes) entries.push_back(ConstantU32(state, group));
+		const auto array = state.builder.Type(spv::OpTypeArray, u32, ConstantU32(state, static_cast<uint32_t>(entries.size())));
+		table->second = state.builder.DefineGlobalVariable(
+		    TypePointer(state, spv::StorageClassPrivate, array), spv::StorageClassPrivate,
+		    state.builder.Constant(spv::OpConstantComposite, array, entries));
+	}
+	const auto pointer = state.builder.AllocateId();
+	state.builder.AddFunction(spv::OpAccessChain, TypePointer(state, spv::StorageClassPrivate, u32),
+	                          pointer, table->second, selected);
+	return Unary(state, spv::OpLoad, u32, pointer);
+}
+
 template <typename Fn>
 auto EmitBufferAccess(ValueEmitContext& ctx, const IR::Inst& inst, IR::MemoryInfo mem,
                       uint32_t components, Fn&& emit) {
@@ -722,8 +806,22 @@ auto EmitBufferAccess(ValueEmitContext& ctx, const IR::Inst& inst, IR::MemoryInf
 	const auto selected = ctx.Arg(handle, 0);
 	const auto representative = SharedIndirectBufferResource(state, root_resource);
 	const auto shared = representative != UINT32_MAX;
-	const auto empty_root = shared && buffer.packed_stride == 0u;
+	const auto groups = has_result && !shared ? GroupFormattedReads(state, mem) : FormattedReadGroups{};
+	const auto grouped = !groups.representatives.empty();
+	EXIT_IF(buffer.indirect_group_offset != UINT32_MAX && !grouped);
+	const auto empty_root = (shared || grouped) && buffer.packed_stride == 0u;
 	const auto selected_access = [&]() {
+		if constexpr (has_result) {
+			if (grouped) {
+				const auto group = LoadFormattedReadClass(state, root_resource, groups, selected);
+				const auto slot = EmitAddU32(state, selected, ConstantU32(state, groups.first_slot - 1u));
+				return EmitIndexSwitch(state, group, static_cast<uint32_t>(groups.representatives.size()),
+				    TypeU32Composite(state, components), [&](uint32_t item) {
+					    mem.resource = groups.representatives[item];
+					    return emit(mem, PrepareMemoryResourceAccess(state, mem, slot));
+				    });
+			}
+		}
 		if (shared) {
 			const auto root_slot = buffer.descriptor_index;
 			const auto child_slot = state.program.info.buffers[buffer.indirect_resources[1]].descriptor_index;

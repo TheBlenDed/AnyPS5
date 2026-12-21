@@ -3936,10 +3936,17 @@ bool SpecializedBuffersValid(const ResourceSpecialization& specialization, bool 
 	});
 }
 
+static bool HasRuntimeIndirectReadGroups(const ResourceSpecialization& specialization) {
+	return std::ranges::any_of(specialization.buffers, [](const auto& buffer) {
+		return buffer.indirect_group_offset != UINT32_MAX;
+	});
+}
+
 static bool CompatibleEmptyBuffer(const ResourcePlan& program, uint32_t index,
                                   const ResourceSpecialization::Buffer& requested,
                                   const ResourceSpecialization::Buffer& candidate) {
 	if (!DirectBufferSlot(program, index, requested) || !DirectBufferSlot(program, index, candidate) ||
+	    requested.indirect_group_offset != UINT32_MAX || candidate.indirect_group_offset != UINT32_MAX ||
 	    requested.indirect_mapping_offset != candidate.indirect_mapping_offset ||
 	    requested.indirect_search_iterations != candidate.indirect_search_iterations) {
 		return false;
@@ -3963,6 +3970,9 @@ bool EmptyBufferServes(const ResourcePlan& program, const ResourceSnapshot& snap
 
 bool SameModuleCode(const ResourcePlan& program, const ResourceSpecialization& requested,
                     const ResourceSpecialization& candidate) {
+	if (HasRuntimeIndirectReadGroups(requested) || HasRuntimeIndirectReadGroups(candidate)) {
+		return requested == candidate;
+	}
 	if (requested.buffers.size() != candidate.buffers.size() || requested.images != candidate.images ||
 	    requested.samplers != candidate.samplers) {
 		return false;
@@ -3983,6 +3993,7 @@ bool SameModuleCode(const ResourcePlan& program, const ResourceSpecialization& r
 
 bool EmptyBuffersServe(const ResourcePlan& program, const ResourceSnapshot& snapshot,
                        const ResourceSpecialization& requested, const ResourceSpecialization& candidate) {
+	if (HasRuntimeIndirectReadGroups(requested) || HasRuntimeIndirectReadGroups(candidate)) return false;
 	if (requested.buffers.size() != candidate.buffers.size() || requested.images != candidate.images ||
 	    requested.samplers != candidate.samplers) {
 		return false;
@@ -4004,6 +4015,7 @@ bool SharesModuleCode(const ResourcePlan& program, const ResourceSnapshot& snaps
 
 bool PopulatedBuffersCoverEmptySpecialization(const ResourcePlan& program, const ResourceSpecialization& empty,
                                               const ResourceSpecialization& populated) {
+	if (HasRuntimeIndirectReadGroups(empty) || HasRuntimeIndirectReadGroups(populated)) return false;
 	if (!SharesEmptyBuffers() || program.stage != ShaderType::Compute ||
 	    empty.buffers.size() != populated.buffers.size() || empty.images != populated.images ||
 	    empty.samplers != populated.samplers) {
@@ -4702,9 +4714,91 @@ static bool MaterializeResourcesOnce(const ResourcePlan& program, const SrtRunti
 	return BuildResourceSpecialization(program, snapshot, specialization, tls.fixed_images);
 }
 
+#if defined(ANYPS5_KYTY)
+static void MaterializeIndirectReadGroups(const ResourcePlan& program, ResourceSnapshot& snapshot,
+                                          ResourceSpecialization& specialization) {
+	static const bool enabled = [] {
+		const auto* runtime = std::getenv("KYTY_RUNTIME_INDIRECT_READ_GROUPS");
+		const auto* grouped = std::getenv("KYTY_GROUP_INDIRECT_BUFFER_LOADS");
+		return runtime != nullptr && std::string_view(runtime) == "1" &&
+		       grouped != nullptr && std::string_view(grouped) == "1";
+	}();
+	if (!enabled || program.stage != ShaderType::Compute) return;
+
+	auto& buffers = specialization.buffers;
+	const auto original_count = program.info.buffers.size();
+	const auto shape = [](const ResourceSpecialization::Buffer& buffer) {
+		return std::tuple {buffer.packed_stride, buffer.descriptor_format, buffer.descriptor_swizzle};
+	};
+	for (uint32_t index = 0; index < original_count; ++index) {
+		const auto& info = program.info.buffers[index];
+		auto& root = buffers[index];
+		if (root.indirect_root != index || root.packed_stride != 0u || !info.read || !info.formatted ||
+		    info.written || info.atomic || info.scalar || info.indirect_write_table) continue;
+
+		const auto* source = Source(program, info.source);
+		if (source == nullptr || !source->indirect_descriptor) continue;
+
+		bool formatted_read = false;
+		bool unsupported_use = false;
+		for (const auto& memory: program.memory_info) {
+			if (memory.planning_only || memory.resource != index) continue;
+			if (memory.kind == ResourceKind::Buffer) {
+				formatted_read |= memory.formatted && !memory.typed;
+				unsupported_use |= !memory.formatted || memory.typed;
+			} else if (memory.kind == ResourceKind::ScalarBuffer || memory.kind == ResourceKind::IndirectBuffer) {
+				unsupported_use = true;
+			}
+		}
+		if (!formatted_read || unsupported_use) continue;
+
+		std::vector<uint32_t> children;
+		for (uint32_t child = 0; child < buffers.size(); ++child) {
+			if (child != index && buffers[child].indirect_root == index) children.push_back(child);
+		}
+		if (children.size() < 3u || children.front() < original_count ||
+		    children.back() - children.front() + 1u != children.size() ||
+		    uint64_t {snapshot.flattened_srt.size()} + children.size() + 1u > UINT32_MAX) continue;
+
+		if (std::ranges::any_of(children, [&](uint32_t child) {
+			const auto& candidate = buffers[child];
+			const auto packed = candidate.packed_stride;
+			return packed == 0u || HasRuntimeStride(packed) ||
+			       (packed & (RuntimeBufferAddressing | RuntimeBufferFormat)) != 0u ||
+			       (packed & StructuredBufferBounds) == 0u || candidate.scalar_empty || candidate.zero_stride_oob ||
+			       Format::GetFormatInfo(candidate.descriptor_format).type == Format::ComponentType::Unknown;
+		})) continue;
+
+		std::vector<decltype(shape(root))> canonical;
+		canonical.reserve(children.size());
+		for (const auto child: children) canonical.push_back(shape(buffers[child]));
+		std::ranges::sort(canonical);
+		const auto duplicates = std::ranges::unique(canonical);
+		canonical.erase(duplicates.begin(), duplicates.end());
+		if (canonical.size() < 2u || canonical.size() == children.size()) continue;
+
+		root.indirect_group_offset = static_cast<uint32_t>(snapshot.flattened_srt.size());
+		snapshot.flattened_srt.push_back(0u);
+		for (const auto child: children) {
+			const auto group = std::ranges::lower_bound(canonical, shape(buffers[child]));
+			snapshot.flattened_srt.push_back(static_cast<uint32_t>(group - canonical.begin()));
+		}
+		for (size_t ordinal = 0; ordinal < children.size(); ++ordinal) {
+			auto& buffer = buffers[children[ordinal]];
+			std::tie(buffer.packed_stride, buffer.descriptor_format, buffer.descriptor_swizzle) =
+			    ordinal < canonical.size() ? canonical[ordinal] : canonical.front();
+		}
+	}
+}
+#endif
+
 bool MaterializeResources(const ResourcePlan& program, const SrtRuntime& runtime,
                           ResourceSnapshot& snapshot, ResourceSpecialization& specialization) {
-	return MaterializeResourcesForViews(program, runtime, snapshot, specialization, {});
+	if (!MaterializeResourcesForViews(program, runtime, snapshot, specialization, {})) return false;
+#if defined(ANYPS5_KYTY)
+	MaterializeIndirectReadGroups(program, snapshot, specialization);
+#endif
+	return true;
 }
 
 static bool StoresAtRunTimeFormat(const Format::BufferFormatInfo& format) {
@@ -5689,6 +5783,7 @@ uint64_t ApplyResourceSpecialization(Program& program, const ResourceSpecializat
 		buffer.indirect_root              = source.indirect_root;
 		buffer.indirect_mapping_offset    = source.indirect_mapping_offset;
 		buffer.indirect_search_iterations = source.indirect_search_iterations;
+		buffer.indirect_group_offset      = source.indirect_group_offset;
 		buffer.indirect_resources.clear();
 	}
 	for (uint32_t index = 0; index < buffers.size(); ++index) {
@@ -6439,6 +6534,9 @@ static bool RuntimeTablesFit(const ResourceSnapshot& snapshot, const ResourceSpe
 bool AlignResources(const ResourcePlan& program, const ResourceSnapshot& snapshot,
                     const ResourceSpecialization& specialization, const ResourceSpecialization& target,
                     ResourceSnapshot* aligned) {
+	if (HasRuntimeIndirectReadGroups(specialization) || HasRuntimeIndirectReadGroups(target)) {
+		return RefuseServe(ServeRefusal::Step::UnstableLayout);
+	}
 	if (!GenericComputeVariants() || program.stage != ShaderType::Compute ||
 	    specialization.buffers.size() != target.buffers.size() ||
 	    snapshot.buffers.size() != specialization.buffers.size() ||
@@ -6658,6 +6756,9 @@ ImageAddressing Addressing(const ResourceSpecialization::Image& image) {
 
 bool CanRebindComputeImages(const ResourcePlan& program, const ResourceSpecialization& specialization,
                             const ResourceSpecialization& target, const ResourceSnapshot* snapshot) {
+	if (HasRuntimeIndirectReadGroups(specialization) || HasRuntimeIndirectReadGroups(target)) {
+		return RefuseServe(ServeRefusal::Step::UnstableLayout);
+	}
 	if (HasImageBanks(target)) {
 		ResourceSpecialization     lifted;
 		std::vector<BankPlacement> placements;
@@ -6922,6 +7023,7 @@ bool WidenSpecialization(const ResourcePlan& program, const ResourceSnapshot& sn
                          const ResourceSpecialization&                  specialization,
                          std::span<const ResourceSpecialization* const> known, ResourceSpecialization& widened) {
 	if (!GenericComputeVariants() || program.stage != ShaderType::Compute ||
+	    HasRuntimeIndirectReadGroups(specialization) ||
 	    !g_stable_indirect_layouts.load(std::memory_order_relaxed)) {
 		return false;
 	}

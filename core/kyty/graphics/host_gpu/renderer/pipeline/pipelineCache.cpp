@@ -1502,12 +1502,14 @@ ShaderModule* PipelineCache::Program::ShareModule(const ShaderRecompiler::IR::Re
 void PipelineCache::Program::PromoteEmptyBuffers(const ShaderRecompiler::IR::ResourceSnapshot& snapshot,
                                                  ShaderRecompiler::IR::ResourceSpecialization& specialization,
                                                  uint32_t push_data_cursor) const {
-	if (!ShaderRecompiler::IR::SharesEmptyBuffers()) return;
+	const auto runtime_group = [](const auto& buffer) { return buffer.indirect_group_offset != UINT32_MAX; };
+	if (!ShaderRecompiler::IR::SharesEmptyBuffers() || std::ranges::any_of(specialization.buffers, runtime_group)) return;
 	auto promoted = specialization;
 	bool changed  = false;
 	for (const auto& module: modules) {
 		const auto& candidate = module.specialization.buffers;
-		if (module.shared_variant || module.linked_prepared || candidate.size() != promoted.buffers.size()) continue;
+		if (module.shared_variant || module.linked_prepared || candidate.size() != promoted.buffers.size() ||
+		    std::ranges::any_of(candidate, runtime_group)) continue;
 		for (uint32_t i = 0; i < candidate.size(); i++) {
 			const auto& form = candidate[i];
 			if (form.zero_stride_oob || form.scalar_empty || form == specialization.buffers[i] ||
