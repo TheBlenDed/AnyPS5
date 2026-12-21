@@ -31,6 +31,7 @@
 #include <array>
 #include <atomic>
 #include <chrono>
+#include <cstdio>
 #include <cstdlib>
 #include <filesystem>
 #include <fmt/format.h>
@@ -448,6 +449,36 @@ private:
 
 }
 
+// A numbered, non-repeat VideoOut request. The clock records the Vulkan return,
+// not the later flip callback or a physical display scanout.
+struct PresentWitness {
+	uint64_t frame;
+	bool blank;
+
+	static bool Enabled() {
+#if defined(ANYPS5_KYTY)
+		static const bool enabled = [] {
+			const auto* option = std::getenv("ANYPS5_PRESENT_DIMENSIONS");
+			return option != nullptr && option[0] == '1' && option[1] == '\0';
+		}();
+		return enabled;
+#else
+		return false;
+#endif
+	}
+
+	void Mark(const char* status) const {
+		if (frame == 0 || !Enabled()) return;
+		static std::atomic<uint64_t> sequence {0};
+		const auto qpc_ns = std::chrono::duration_cast<std::chrono::nanoseconds>(
+		    std::chrono::steady_clock::now().time_since_epoch()).count();
+		const auto id = sequence.fetch_add(1, std::memory_order_relaxed) + 1;
+		std::fprintf(stderr, "[kyty-present-result] qpc_ns=%lld event=%llu frame=%llu status=%s\n",
+		             static_cast<long long>(qpc_ns), static_cast<unsigned long long>(id),
+		             static_cast<unsigned long long>(frame), status);
+	}
+};
+
 class Swapchain final {
 public:
 	enum class Status : uint8_t { Success, Busy, Recreate, SurfaceLost };
@@ -459,12 +490,12 @@ public:
 	void                 Create();
 	bool                 Recreate(CommandScheduler& scheduler, bool surface_lost, bool repeat);
 	[[nodiscard]] Status CheckExtent() const;
-	[[nodiscard]] Status AcquireNextImage(CommandScheduler& scheduler, bool repeat);
+	[[nodiscard]] Status AcquireNextImage(CommandScheduler& scheduler, bool repeat, const PresentWitness& witness);
 	[[nodiscard]] bool   PrepareSystemOverlay();
 	void     RecordPresentCommands(CommandBuffer& command, Presenter::Frame* source,
 	                               const Presenter::Layer& overlay, bool draw_system_overlay);
 	uint64_t Submit(CommandScheduler& scheduler);
-	[[nodiscard]] Status Present(bool repeat = false);
+	[[nodiscard]] Status Present(bool repeat, const PresentWitness& witness);
 	bool RecordCapture(CommandBuffer& command, uint64_t frame) {
 		return m_capture.Record(command.Handle(), m_images[m_image_index], m_format, m_extent,
 		                        m_capture_transfer_supported, frame);
@@ -509,6 +540,17 @@ private:
 	bool             m_hdr_active    = false;
 	vk::Extent2D     m_extent {};
 	vk::Extent2D                   m_window_extent {};
+#if defined(ANYPS5_KYTY)
+	struct PresentDimensions {
+		vk::Extent2D source;
+		vk::Extent2D drawable;
+		vk::Extent2D swapchain;
+		vk::Rect2D visible;
+		bool operator==(const PresentDimensions&) const = default;
+	};
+	PresentDimensions m_pending_dimensions {};
+	PresentDimensions m_reported_dimensions {};
+#endif
 	std::vector<vk::Image>         m_images;
 	std::vector<vk::ImageView>     m_image_views;
 	std::vector<vk::Semaphore>     m_image_acquired;
@@ -948,7 +990,7 @@ Swapchain::Status Swapchain::CheckExtent() const {
 	return !m_handle || m_window_extent != extent ? Status::Recreate : Status::Success;
 }
 
-Swapchain::Status Swapchain::AcquireNextImage(CommandScheduler& scheduler, bool repeat) {
+Swapchain::Status Swapchain::AcquireNextImage(CommandScheduler& scheduler, bool repeat, const PresentWitness& witness) {
 	if (m_retire_tick != 0 && scheduler.IsFree(m_retire_tick)) {
 		ReleaseRetired();
 		m_first_present.reset();
@@ -983,6 +1025,7 @@ Swapchain::Status Swapchain::AcquireNextImage(CommandScheduler& scheduler, bool 
 			LOGF("vkAcquireNextImageKHR returned vk::Result::eErrorSurfaceLostKHR\n");
 			return Status::SurfaceLost;
 		default:
+			witness.Mark("fatal_acquire");
 			GpuBreadcrumbs::ReportDeviceLost(m_window.graphic_ctx, result, "vkAcquireNextImageKHR", "presentation", tick);
 			EXIT("vkAcquireNextImageKHR failed: %s\n", vk::to_string(result).c_str());
 	}
@@ -1647,6 +1690,14 @@ void Swapchain::RecordPresentCommands(CommandBuffer& command, Presenter::Frame* 
 	const auto  game_rect     = !Config::StretchEnabled() && aspect_source != nullptr
 	                               ? FitAspect(aspect_source->image.extent, m_extent)
 	                               : vk::Rect2D {{0, 0}, m_extent};
+#if defined(ANYPS5_KYTY)
+	if (PresentWitness::Enabled()) {
+		const auto source_extent = source == nullptr
+		    ? vk::Extent2D {} : vk::Extent2D {source->image.extent.width, source->image.extent.height};
+		m_pending_dimensions = {source_extent, m_window_extent, m_extent,
+		                        source == nullptr ? vk::Rect2D {} : game_rect};
+	}
+#endif
 	const bool  upscaled      = m_upscale_mode.fsr && source != nullptr && !convert_source &&
 	                            (game_rect.extent.width > source->image.extent.width ||
 	                             game_rect.extent.height > source->image.extent.height);
@@ -1846,7 +1897,7 @@ uint64_t Swapchain::Submit(CommandScheduler& scheduler) {
 	}
 }
 
-Swapchain::Status Swapchain::Present(bool repeat) {
+Swapchain::Status Swapchain::Present(bool repeat, const PresentWitness& witness) {
 	const auto         ready = m_render_complete[m_image_index];
 	vk::PresentInfoKHR present {};
 	present.sType              = vk::StructureType::ePresentInfoKHR;
@@ -1875,15 +1926,32 @@ Swapchain::Status Swapchain::Present(bool repeat) {
 			m_suboptimal = true;
 			break;
 		case vk::Result::eErrorOutOfDateKHR:
+			witness.Mark("retry_outdated");
 			LOGF("vkQueuePresentKHR returned vk::Result::eErrorOutOfDateKHR\n");
 			return Status::Recreate;
 		case vk::Result::eErrorSurfaceLostKHR:
+			witness.Mark("retry_surface");
 			LOGF("vkQueuePresentKHR returned vk::Result::eErrorSurfaceLostKHR\n");
 			return Status::SurfaceLost;
 		default:
+			witness.Mark("fatal_present");
 			GpuBreadcrumbs::ReportDeviceLost(m_window.graphic_ctx, result, "vkQueuePresentKHR", "presentation", m_image_acquired_ticks[m_frame_index]);
 			EXIT("vkQueuePresentKHR failed: %s\n", vk::to_string(result).c_str());
 	}
+	witness.Mark(witness.blank ? "blank" : (result == vk::Result::eSuboptimalKHR ? "suboptimal" : "ok"));
+#if defined(ANYPS5_KYTY)
+	if (m_pending_dimensions.swapchain.width != 0 && m_pending_dimensions != m_reported_dimensions) {
+		const auto& dims = m_pending_dimensions;
+		const auto qpc_ns = std::chrono::duration_cast<std::chrono::nanoseconds>(
+		    std::chrono::steady_clock::now().time_since_epoch()).count();
+		std::fprintf(stderr, "[kyty-present-dimensions] qpc_ns=%lld source=%ux%u sdl_drawable=%ux%u swapchain=%ux%u "
+		             "visible=%d,%d,%u,%u\n",
+		             static_cast<long long>(qpc_ns), dims.source.width, dims.source.height,
+		             dims.drawable.width, dims.drawable.height, dims.swapchain.width, dims.swapchain.height,
+		             dims.visible.offset.x, dims.visible.offset.y, dims.visible.extent.width, dims.visible.extent.height);
+		m_reported_dimensions = dims;
+	}
+#endif
 	if (!repeat) {
 		NotePresentGap();
 	}
@@ -2025,22 +2093,34 @@ bool Presenter::Impl::Present(bool (*flip_ready)(void*), void* context, uint64_t
 	const auto* main_frame = layers[0].frame;
 	const bool hdr_changed = main_frame != nullptr && !main_frame->blank &&
 	                         swapchain.SetHdr((main_frame->source_flags & 4u) != 0);
+	const PresentWitness witness {repeat ? 0 : frame_number, main_frame == nullptr || main_frame->blank};
 	const auto extent = swapchain.CheckExtent();
-	if (extent == Swapchain::Status::Busy) return false;
+	if (extent == Swapchain::Status::Busy) {
+		witness.Mark("drop_busy");
+		return false;
+	}
 	if (recovery == Swapchain::Status::Success && (hdr_changed || extent == Swapchain::Status::Recreate || swapchain.Suboptimal())) {
 		recovery = Swapchain::Status::Recreate;
 	}
 	for (uint32_t attempt = 0; attempt < 2; attempt++) {
-		if (recovery != Swapchain::Status::Success && !RecoverSwapchain(repeat)) return false;
+		if (recovery != Swapchain::Status::Success && !RecoverSwapchain(repeat)) {
+			witness.Mark("drop_recovery");
+			return false;
+		}
 		if (swapchain.ImageCount() == 0 || (repeat && flip_ready(context))) {
+			witness.Mark("drop_no_image");
 			return false;
 		}
 		auto status = [&] {
 			ScopedTimer acquire_time(Counter::PresentAcquireNs);
-			return swapchain.AcquireNextImage(present_scheduler, repeat);
+			return swapchain.AcquireNextImage(present_scheduler, repeat, witness);
 		}();
 		if (status != Swapchain::Status::Success) {
-			if (status == Swapchain::Status::Busy) return false;
+			if (status == Swapchain::Status::Busy) {
+				witness.Mark("drop_acquire");
+				return false;
+			}
+			witness.Mark(status == Swapchain::Status::SurfaceLost ? "retry_acquire_surface" : "retry_acquire");
 			recovery = status;
 			if (repeat) return false;
 			continue;
@@ -2064,7 +2144,7 @@ bool Presenter::Impl::Present(bool (*flip_ready)(void*), void* context, uint64_t
 				layer.frame->present_tick = tick;
 			}
 		}
-		status = swapchain.Present(repeat);
+		status = swapchain.Present(repeat, witness);
 		if (capturing) swapchain.FinishCapture(present_scheduler, tick, frame_number, status == Swapchain::Status::Success);
 		if (status != Swapchain::Status::Success) {
 			recovery = status;
@@ -2078,6 +2158,7 @@ bool Presenter::Impl::Present(bool (*flip_ready)(void*), void* context, uint64_t
 		}
 		return true;
 	}
+	witness.Mark("drop_exhausted");
 	LOGF("Vulkan presentation retry exhausted; dropping frame\n");
 	Common::DebugCounters::Add(Common::DebugCounters::Counter::DroppedPresents);
 	return false;

@@ -19,6 +19,7 @@
 #include <span>
 #include <stdexcept>
 #include <string>
+#include <string_view>
 
 #ifdef _WIN32
 #include "SDL_syswm.h"
@@ -40,6 +41,44 @@ int initialDisplayIndex() {
     const auto count = SDL_GetNumVideoDisplays();
     require(end != value && *end == '\0' && index >= 0 && index < count, "ANYPS5_DISPLAY_INDEX is not a connected display index");
     return static_cast<int>(index);
+}
+
+const char* SetFixedDrawableSize(SDL_Window* window, HostWindowSize target, const SDL_Rect& usable) {
+    HostWindowSize logical;
+    HostWindowSize drawable;
+    SDL_GetWindowSize(window, &logical.width, &logical.height);
+    SDL_Vulkan_GetDrawableSize(window, &drawable.width, &drawable.height);
+    if (logical.width <= 0 || logical.height <= 0 || drawable.width <= 0 || drawable.height <= 0) {
+        return "drawable_unavailable";
+    }
+
+    const auto toLogical = [](int pixels, int windowUnits, int drawablePixels) {
+        return (std::int64_t{pixels} * windowUnits + drawablePixels / 2) / drawablePixels;
+    };
+    const auto width = toLogical(target.width, logical.width, drawable.width);
+    const auto height = toLogical(target.height, logical.height, drawable.height);
+    int top = 0, left = 0, bottom = 0, right = 0;
+    if (SDL_GetWindowBordersSize(window, &top, &left, &bottom, &right) != 0) {
+        return "bounds_unavailable";
+    }
+    if (width < DisplayWindowMinimumWidth || height < DisplayWindowMinimumHeight ||
+        width + left + right > usable.w || height + top + bottom > usable.h ||
+        width > HostWindowSizeMaximum || height > HostWindowSizeMaximum) {
+        return "target_does_not_fit";
+    }
+
+    const HostWindowSize wanted{static_cast<int>(width), static_cast<int>(height)};
+    if (!(drawable == target)) {
+        SDL_SetWindowSize(window, wanted.width, wanted.height);
+        SDL_Vulkan_GetDrawableSize(window, &drawable.width, &drawable.height);
+        if (!(drawable == target)) {
+            SDL_SetWindowSize(window, logical.width, logical.height);
+            return "target_inexact";
+        }
+    }
+    SDL_SetWindowMinimumSize(window, wanted.width, wanted.height);
+    SDL_SetWindowMaximumSize(window, wanted.width, wanted.height);
+    return "applied";
 }
 
 void applyAppIcon(SDL_Window* window) {
@@ -112,18 +151,24 @@ void DisplayWindow::create(std::uint32_t sourceWidth, std::uint32_t sourceHeight
     const auto boundsHeight = static_cast<std::uint32_t>(static_cast<std::uint64_t>(usable.h) * DisplayWindowInitialSizePercent / 100);
     auto initialSize = AgcDriver::ComputeContainSize_nid_postfix(sourceWidth, sourceHeight, boundsWidth, boundsHeight, true);
     const char* sizeSetting = std::getenv("ANYPS5_WINDOW_SIZE");
-    if (sizeSetting != nullptr && *sizeSetting != '\0') {
-        if (const auto size = ParseHostWindowSize(sizeSetting)) {
-            initialSize.width = std::max(static_cast<std::uint32_t>(size->width), DisplayWindowMinimumWidth);
-            initialSize.height = std::max(static_cast<std::uint32_t>(size->height), DisplayWindowMinimumHeight);
-        } else {
-            std::fprintf(stderr, "DisplayWindow: ANYPS5_WINDOW_SIZE is not <width>x<height> with each side from 1 to %d; the window keeps its default size\n", HostWindowSizeMaximum);
-        }
+    const auto size = ParseHostWindowSize(sizeSetting);
+    const auto* fixedSetting = std::getenv("ANYPS5_WINDOW_FIXED");
+    const bool fixedRequested = fixedSetting != nullptr && std::string_view(fixedSetting) == "1";
+    fixedWindow = fixedRequested && size.has_value();
+    if (fixedRequested && !fixedWindow) {
+        std::fputs("[videoout-window-fixed] status=invalid_target\n", stderr);
+    }
+    if (size && !fixedWindow) {
+        initialSize.width = std::max(static_cast<std::uint32_t>(size->width), DisplayWindowMinimumWidth);
+        initialSize.height = std::max(static_cast<std::uint32_t>(size->height), DisplayWindowMinimumHeight);
+    } else if (sizeSetting != nullptr && *sizeSetting != '\0' && !size) {
+        std::fprintf(stderr, "DisplayWindow: ANYPS5_WINDOW_SIZE is not <width>x<height> with each side from 1 to %d; the window keeps its default size\n", HostWindowSizeMaximum);
     }
     require(initialSize.width >= DisplayWindowMinimumWidth && initialSize.height >= DisplayWindowMinimumHeight, "initial window extent is smaller than the minimum");
     const char* fullscreenSetting = std::getenv("ANYPS5_FULLSCREEN");
     bool unrecognizedFullscreen = false;
-    const auto fullscreenMode = ParseHostFullscreenMode(fullscreenSetting, &unrecognizedFullscreen);
+    const auto fullscreenMode = fixedWindow ? HostFullscreenMode::Windowed
+                                            : ParseHostFullscreenMode(fullscreenSetting, &unrecognizedFullscreen);
     if (unrecognizedFullscreen) std::fprintf(stderr, "%s\n", HostFullscreenWarning(fullscreenSetting).c_str());
     const auto title = GetAppTitle_nid_postfix();
     AgcDriverLockVulkanLoader_nid_postfix();
@@ -132,7 +177,8 @@ void DisplayWindow::create(std::uint32_t sourceWidth, std::uint32_t sourceHeight
 #ifdef __linux__
     if (std::getenv("ANYPS5_HEADLESS") != nullptr) vulkanFlag = 0;
 #endif
-    window = SDL_CreateWindow(title.value, SDL_WINDOWPOS_CENTERED_DISPLAY(displayIndex), SDL_WINDOWPOS_CENTERED_DISPLAY(displayIndex), static_cast<int>(initialSize.width), static_cast<int>(initialSize.height), SDL_WINDOW_SHOWN | vulkanFlag | SDL_WINDOW_RESIZABLE | SDL_WINDOW_ALLOW_HIGHDPI | fullscreenFlag);
+    const auto resizeFlag = fixedWindow ? 0u : static_cast<Uint32>(SDL_WINDOW_RESIZABLE);
+    window = SDL_CreateWindow(title.value, SDL_WINDOWPOS_CENTERED_DISPLAY(displayIndex), SDL_WINDOWPOS_CENTERED_DISPLAY(displayIndex), static_cast<int>(initialSize.width), static_cast<int>(initialSize.height), SDL_WINDOW_SHOWN | vulkanFlag | SDL_WINDOW_ALLOW_HIGHDPI | resizeFlag | fullscreenFlag);
     AgcDriverUnlockVulkanLoader_nid_postfix();
     require(window != nullptr, SDL_GetError());
     SDL_SetWindowMinimumSize(window, static_cast<int>(DisplayWindowMinimumWidth), static_cast<int>(DisplayWindowMinimumHeight));
@@ -141,7 +187,20 @@ void DisplayWindow::create(std::uint32_t sourceWidth, std::uint32_t sourceHeight
     hostWindow = std::make_unique<SdlHostWindow>(window);
     fullscreen = std::make_unique<HostFullscreenState>(*hostWindow);
     fullscreen->Adopt(fullscreenMode, HostWindowSize{static_cast<int>(initialSize.width), static_cast<int>(initialSize.height)});
-    if (fullscreenMode == HostFullscreenMode::Windowed && WindowModeStartsBorderless(std::getenv("ANYPS5_WINDOW_MODE"))) enterBorderless();
+    if (fixedWindow) {
+        const char* status = SetFixedDrawableSize(window, *size, usable);
+        SDL_SetWindowPosition(window, SDL_WINDOWPOS_CENTERED_DISPLAY(displayIndex), SDL_WINDOWPOS_CENTERED_DISPLAY(displayIndex));
+        std::uint32_t width = 0, height = 0;
+        DrawableSize(width, height);
+        if ((width != static_cast<unsigned>(size->width) || height != static_cast<unsigned>(size->height)) &&
+            std::string_view(status) == "applied") {
+            status = "target_inexact";
+        }
+        std::fprintf(stderr, "[videoout-window-fixed] status=%s target=%dx%d drawable=%ux%u display=%d\n",
+                     status, size->width, size->height, width, height, displayIndex);
+    } else if (fullscreenMode == HostFullscreenMode::Windowed && WindowModeStartsBorderless(std::getenv("ANYPS5_WINDOW_MODE"))) {
+        enterBorderless();
+    }
 }
 
 void DisplayWindow::updateAspectRatio(std::uint32_t sourceWidth, std::uint32_t sourceHeight) {
@@ -159,6 +218,7 @@ void DisplayWindow::Destroy() noexcept {
     SDL_DestroyWindow(window);
     window = nullptr;
     borderless = false;
+    fixedWindow = false;
 }
 
 SDL_Window* DisplayWindow::Handle() const {
@@ -166,6 +226,7 @@ SDL_Window* DisplayWindow::Handle() const {
 }
 
 void DisplayWindow::ToggleFullscreen() {
+    if (fixedWindow) return;
     require(window != nullptr && fullscreen != nullptr, "window must exist before toggling fullscreen");
     if (borderless) leaveBorderless();
     fullscreen->Toggle();
@@ -173,6 +234,7 @@ void DisplayWindow::ToggleFullscreen() {
 }
 
 void DisplayWindow::ToggleBorderless() {
+    if (fixedWindow) return;
     require(window != nullptr && fullscreen != nullptr, "window must exist before toggling borderless");
     if (borderless) {
         leaveBorderless();
@@ -409,8 +471,13 @@ void DisplayWindow::applyAspectRatio(void* hwnd, std::uintptr_t edge, void* rect
 std::intptr_t DisplayWindow::windowProc(void* hwnd, unsigned int message, std::uintptr_t wParam, std::intptr_t lParam, std::uintptr_t subclassId, std::uintptr_t referenceData) {
 #ifdef _WIN32
     static_cast<void>(subclassId);
-    if (message == WM_SIZING) {
-        reinterpret_cast<const DisplayWindow*>(referenceData)->applyAspectRatio(hwnd, wParam, reinterpret_cast<void*>(lParam));
+    const auto* self = reinterpret_cast<const DisplayWindow*>(referenceData);
+    if (self->fixedWindow && message == WM_SYSCOMMAND) {
+        const auto command = wParam & 0xfff0u;
+        if (command == SC_SIZE || command == SC_MAXIMIZE) return 0;
+    }
+    if (message == WM_SIZING && !self->fixedWindow) {
+        self->applyAspectRatio(hwnd, wParam, reinterpret_cast<void*>(lParam));
         return TRUE;
     }
     return DefSubclassProc(static_cast<HWND>(hwnd), message, static_cast<WPARAM>(wParam), static_cast<LPARAM>(lParam));

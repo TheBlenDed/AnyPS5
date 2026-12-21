@@ -62,6 +62,7 @@ private:
     std::uint32_t aspectHeight = 0;
     std::uint64_t frameNum = 0;
     bool borderless = false;
+    bool fixedWindow = false;
     HostWindowRect windowedRect{};
 };
 
