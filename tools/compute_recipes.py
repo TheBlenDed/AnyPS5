@@ -164,7 +164,7 @@ def write_recipes(path, recipes, per_program):
             rsrc2 &= (0x1f << 1) | (0x3f << 7) | (0x1ff << 15)
             mode &= 1 << 15
         rows[digest].add((x, y, z, rsrc1, rsrc2, mode, scratch))
-    with tempfile.NamedTemporaryFile("w", dir=path.parent, delete=False) as out:
+    with tempfile.NamedTemporaryFile("w", dir=path.parent, delete=False, encoding="utf-8") as out:
         temp = Path(out.name)
         try:
             print(f"kyty compute recipes {2 if per_program else 1}", file=out)
@@ -211,7 +211,7 @@ def main():
         scan(path, index, hash_code, stages, recipes, discovered=discovered)
     for image, mapping in args.bindings:
         pairs = []
-        for row in mapping.read_text().splitlines():
+        for row in mapping.read_text(encoding="utf-8").splitlines():
             header, code = row.split()
             pairs.append((int(header, 0), int(code, 0)))
         scan(image, index, hash_code, stages, recipes, pairs, discovered)

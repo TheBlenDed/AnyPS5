@@ -59,7 +59,7 @@ def main():
     parser.add_argument("--top", type=int, default=10)
     parser.add_argument("--thread", choices=["cp", "other"])
     args = parser.parse_args()
-    with args.log.open(errors="replace") as log:
+    with args.log.open(encoding="utf-8", errors="replace") as log:
         rows, replay = read(log)
     if not rows:
         parser.exit(1, "No completed readback detail records.\n")

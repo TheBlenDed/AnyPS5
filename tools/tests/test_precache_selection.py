@@ -1,5 +1,3 @@
-import ctypes
-import ctypes.util
 import json
 import os
 import runpy
@@ -31,10 +29,8 @@ class PrecacheSelectionTest(unittest.TestCase):
         graphics[90] = 1
         graphics[-59] = 42
 
-        lib = ctypes.CDLL(ctypes.util.find_library('xxhash') or 'libxxhash.so.0')
-        lib.XXH3_64bits.argtypes = (ctypes.c_void_p, ctypes.c_size_t)
-        lib.XXH3_64bits.restype = ctypes.c_uint64
-        compute_hash, graphics_hash = [lib.XXH3_64bits(bytes(record[-64:-48]), 16) for record in (shader, graphics)]
+        hash_code = runpy.run_path(str(PRECACHE.parents[1] / 'compute_recipes.py'))['load_xxh3']()
+        compute_hash, graphics_hash = [hash_code(bytes(record[-64:-48]), 16) for record in (shader, graphics)]
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
             store = root / 'fixture.code'
@@ -50,7 +46,7 @@ class PrecacheSelectionTest(unittest.TestCase):
             self.assertFalse(output.exists())
             headers.write_bytes(shader + other_wave + same_state + graphics)
             subprocess.run(command, check=True, capture_output=True)
-            self.assertEqual(output.read_text().splitlines(), [
+            self.assertEqual(output.read_text(encoding='utf-8').splitlines(), [
                 'kyty compute recipes 2',
                 f'{compute_hash:016x} 8 4 1 798720 196612 0 0 ; 8 4 1 798720 196612 32768 0',
             ])

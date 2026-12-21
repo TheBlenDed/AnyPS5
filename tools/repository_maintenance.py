@@ -1198,7 +1198,7 @@ def run(mode):
             return
         if gh("user")["login"] != OWNER:
             raise RuntimeError("The merge credential must belong to the repository owner")
-    event = json.loads(Path(os.environ["GITHUB_EVENT_PATH"]).read_text())
+    event = json.loads(Path(os.environ["GITHUB_EVENT_PATH"]).read_text(encoding="utf-8"))
     inputs = event.get("inputs") or {}
     selected_pull = inputs.get("pull_request")
     selected_thread = inputs.get("thread")
